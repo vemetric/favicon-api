@@ -358,7 +358,42 @@ describe('resolveAndValidateUrl & safeFetch', () => {
         createTestConfig({ BLOCK_PRIVATE_IPS: true, MAX_REDIRECTS: 1 }),
         { dnsLookup: publicLookup }
       )
-    ).rejects.toThrow(SsrfError);
+    ).rejects.toThrow('Exceeded maximum redirects');
+  });
+
+  test('throws a non-SSRF Error on transient DNS failures so they are not misclassified as SSRF', async () => {
+    const failingLookup: DnsLookupFn = async () => {
+      throw new Error('ENOTFOUND');
+    };
+
+    try {
+      await resolveAndValidateUrl('https://transient.example/icon.png', {
+        blockPrivateIps: true,
+        dnsLookup: failingLookup,
+      });
+      throw new Error('Expected resolveAndValidateUrl to reject');
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(SsrfError);
+    }
+  });
+
+  test('returns validated IP addresses from resolveAndValidateUrl for socket pinning', async () => {
+    const publicLookup: DnsLookupFn = async () => [
+      { address: '93.184.216.34', family: 4 },
+      { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+    ];
+
+    const target = await resolveAndValidateUrl('https://public.example/icon.png', {
+      blockPrivateIps: true,
+      dnsLookup: publicLookup,
+    });
+
+    expect(target.url.hostname).toBe('public.example');
+    expect(target.addresses).toEqual([
+      { address: '93.184.216.34', family: 4 },
+      { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+    ]);
   });
 });
 
@@ -461,6 +496,11 @@ describe('End-to-end SSRF protection on routes and favicon fetching', () => {
         path: '/xml',
         body: '<?xml version="1.0"?><secret>token</secret>',
         type: 'application/xml',
+      },
+      {
+        path: '/html-with-svg',
+        body: '<!DOCTYPE html><html><body><svg></svg><p>token</p></body></html>',
+        type: 'text/html',
       },
     ];
 
