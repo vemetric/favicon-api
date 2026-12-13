@@ -25,6 +25,7 @@ import {
   isDefaultFallbackDisabled,
 } from './lib/fallback-image';
 import { resolveDomainMapping } from './lib/domain-mappings';
+import { SsrfError } from './lib/ssrf';
 
 export function createApp(config: AppConfig) {
   const app = new Hono();
@@ -317,12 +318,22 @@ async function handleFallback(
     }
 
     const headers = generateFallbackHeaders(config, timedOut);
-    const contentType = imageFormat === 'svg' ? 'image/svg+xml' : 'image/png';
+    const contentType = getContentTypeFromFormat(imageFormat);
     return c.body(new Uint8Array(buffer), 200, {
       ...headers,
       'Content-Type': contentType,
     });
   } catch (error) {
+    if (error instanceof SsrfError) {
+      logger.warn({ err: error }, 'Blocked unsafe default image URL');
+      const headers = generateErrorHeaders(config);
+      return c.json(
+        { error: 'Default image URL must use HTTP(S) and cannot target private IPs' },
+        400,
+        headers
+      );
+    }
+
     logger.error({ err: error }, 'Error fetching default image');
     const headers = generateErrorHeaders(config);
     return c.json({ error: 'Failed to fetch default image' }, 500, headers);

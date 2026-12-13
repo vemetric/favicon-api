@@ -4,11 +4,38 @@
  */
 
 /**
- * Check if buffer contains SVG data
+ * Check if buffer contains an SVG document (root element is `<svg`, after optional
+ * UTF-8 BOM, whitespace, XML declarations/PIs, comments, and SVG DOCTYPE).
  */
 export function isSvg(buffer: Buffer): boolean {
-  const header = buffer.toString('utf8', 0, 100).toLowerCase();
-  return header.includes('<svg') || header.includes('<?xml');
+  let content = buffer.toString('utf8', 0, 2048).replace(/^\uFEFF/, '');
+
+  // Strip leading whitespace, XML processing instructions, comments, and SVG DOCTYPE
+  while (true) {
+    const trimmed = content.trimStart();
+    if (trimmed.startsWith('<?')) {
+      const end = trimmed.indexOf('?>');
+      if (end === -1) return false;
+      content = trimmed.slice(end + 2);
+      continue;
+    }
+    if (trimmed.startsWith('<!--')) {
+      const end = trimmed.indexOf('-->');
+      if (end === -1) return false;
+      content = trimmed.slice(end + 3);
+      continue;
+    }
+    if (/^<!doctype\s+svg\b/i.test(trimmed)) {
+      const end = trimmed.indexOf('>');
+      if (end === -1) return false;
+      content = trimmed.slice(end + 1);
+      continue;
+    }
+    content = trimmed;
+    break;
+  }
+
+  return /^<svg(?:\s|>|\/|$)/i.test(content);
 }
 
 export function isIco(buffer: Buffer): boolean {

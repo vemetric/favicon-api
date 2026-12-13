@@ -3,28 +3,11 @@
  */
 
 import { z } from 'zod';
+import { isAllowedUrl, isPrivateIp } from './ssrf';
 
-/**
- * Check if hostname is a private IP address
- */
-function isPrivateIp(hostname: string): boolean {
-  // Localhost
-  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') {
-    return true;
-  }
+export { isPrivateIp };
 
-  // Private IP ranges
-  const privateRanges = [
-    /^10\./,
-    /^172\.(1[6-9]|2[0-9]|3[01])\./,
-    /^192\.168\./,
-    /^169\.254\./, // Link-local
-    /^fc00:/, // IPv6 unique local
-    /^fe80:/, // IPv6 link-local
-  ];
-
-  return privateRanges.some((range) => range.test(hostname));
-}
+const HAS_SCHEME_REGEX = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//;
 
 /**
  * Custom Zod refinement for URL validation with SSRF protection
@@ -34,40 +17,32 @@ const createUrlValidator = (blockPrivateIps: boolean) =>
     .string({ message: 'URL is required' })
     .min(1, 'URL is required')
     .transform((url) => {
-      // Add protocol if missing
-      return url.startsWith('http') ? url : `https://${url}`;
+      // Preserve explicit schemes (so non-HTTP(S) schemes are rejected rather than prefixed)
+      return HAS_SCHEME_REGEX.test(url) ? url : `https://${url}`;
     })
     .pipe(
       z
         .string()
         .url('Invalid URL format')
-        .refine(
-          (url) => {
-            try {
-              const parsed = new URL(url);
-              // Check protocol
-              if (!['http:', 'https:'].includes(parsed.protocol)) {
-                return false;
-              }
-              // Check that hostname is not empty
-              if (!parsed.hostname) {
-                return false;
-              }
-              // SSRF protection
-              if (blockPrivateIps && isPrivateIp(parsed.hostname)) {
-                return false;
-              }
-              return true;
-            } catch {
-              // If URL constructor throws, it's an invalid URL
-              return false;
-            }
-          },
-          {
-            message: 'Invalid URL or access to private IPs not allowed',
-          }
-        )
+        .refine((url) => isAllowedUrl(url, blockPrivateIps), {
+          message: 'Invalid URL or access to private IPs not allowed',
+        })
     );
+
+/**
+ * Custom Zod validator for the `default` query parameter ("none" or safe HTTP(S) URL)
+ */
+const createDefaultImageValidator = (blockPrivateIps: boolean) =>
+  z
+    .union([
+      z.literal('none'),
+      z
+        .url('Default image must be a valid URL or "none"')
+        .refine((url) => isAllowedUrl(url, blockPrivateIps), {
+          message: 'Default image URL must use HTTP(S) and cannot target private IPs',
+        }),
+    ])
+    .optional();
 
 // Query parameter schema
 export const queryParamsSchema = (blockPrivateIps: boolean) =>
@@ -88,9 +63,7 @@ export const queryParamsSchema = (blockPrivateIps: boolean) =>
       ),
     format: z.enum(['png', 'jpg', 'webp']).optional(),
     // "none" returns a 404 instead of a fallback image, like DEFAULT_IMAGE_URL=none for a single request.
-    default: z
-      .union([z.literal('none'), z.url('Default image must be a valid URL or "none"')])
-      .optional(),
+    default: createDefaultImageValidator(blockPrivateIps),
   });
 
 export type QueryParams = z.infer<ReturnType<typeof queryParamsSchema>>;

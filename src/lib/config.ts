@@ -4,6 +4,14 @@
  */
 
 import { z } from 'zod';
+import { isAllowedUrl } from './ssrf';
+
+const httpUrlSchema = z
+  .string()
+  .url()
+  .refine((url) => isAllowedUrl(url, false), {
+    message: 'URL must use http or https protocol',
+  });
 
 // Zod schema for environment variables
 const envSchema = z.object({
@@ -12,7 +20,7 @@ const envSchema = z.object({
   HOST: z.string().default('0.0.0.0'),
 
   // Fallback image. Set to "none" to disable the default fallback image.
-  DEFAULT_IMAGE_URL: z.union([z.literal('none'), z.string().url()]).optional(),
+  DEFAULT_IMAGE_URL: z.union([z.literal('none'), httpUrlSchema]).optional(),
 
   // Cache control headers (in seconds) - applies to both browser and CDN
   CACHE_CONTROL_SUCCESS: z
@@ -53,7 +61,7 @@ const envSchema = z.object({
   VEMETRIC_HOST: z.string().optional(),
 
   // Redirect URL for requests without domain (optional for self-hosters)
-  REDIRECT_URL: z.string().url().optional(),
+  REDIRECT_URL: httpUrlSchema.optional(),
 
   // Fallback API (Google's favicon API) - enabled by default
   USE_FALLBACK_API: z

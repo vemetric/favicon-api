@@ -9,6 +9,10 @@ import type { AppConfig } from './config';
 import { parseDataUrl, validateImage } from './image-processor';
 import { isDataUrl } from './validators';
 import { withTimeout } from './abort-signal';
+import { safeFetch, readResponseBufferWithLimit } from './ssrf';
+
+const MAX_HTML_SIZE = 10 * 1024 * 1024; // 10 MB
+const MAX_MANIFEST_SIZE = 1 * 1024 * 1024; // 1 MB
 
 /**
  * Browser-like User-Agent for HTML parsing (sites often block bots for HTML)
@@ -54,7 +58,7 @@ export async function findFavicons(
   const favicons: FaviconSource[] = [];
 
   // Ensure URL has protocol
-  const targetUrl = url.startsWith('http') ? url : `https://${url}`;
+  const targetUrl = /^https?:\/\//i.test(url) ? url : `https://${url}`;
 
   // Parse the requested site - we'll use it for fallbacks even if HTML fetch fails.
   // Use host (not hostname) so a non-default port is kept
@@ -131,7 +135,7 @@ export async function findFavicons(
   if (config.USE_FALLBACK_API) {
     const trimmedDomain = url.trim();
     const parsedUrl = new URL(
-      trimmedDomain.startsWith('http') ? trimmedDomain : `https://${trimmedDomain}`
+      /^https?:\/\//i.test(trimmedDomain) ? trimmedDomain : `https://${trimmedDomain}`
     );
     const formattedDomain = `https://${parsedUrl.hostname}`;
 
@@ -194,7 +198,7 @@ async function fetchHtml(
   const settled = new AbortController();
   const attemptSignal = AbortSignal.any([deadline, settled.signal]);
 
-  const honest = requestHtml(url, config.USER_AGENT, attemptSignal);
+  const honest = requestHtml(url, config, config.USER_AGENT, attemptSignal);
 
   const browser = new Promise<boolean>((resolve) => {
     const timer = setTimeout(() => resolve(true), browserUaDelay);
@@ -206,7 +210,7 @@ async function fetchHtml(
       .finally(() => clearTimeout(timer));
   }).then((start) =>
     start
-      ? requestHtml(url, BROWSER_USER_AGENT, attemptSignal)
+      ? requestHtml(url, config, BROWSER_USER_AGENT, attemptSignal)
       : Promise.reject(new Error('Browser User-Agent not needed'))
   );
 
@@ -226,24 +230,25 @@ async function fetchHtml(
 
 async function requestHtml(
   url: string,
+  config: AppConfig,
   userAgent: string,
   signal: AbortSignal
 ): Promise<{ html: string; finalUrl: string }> {
-  const response = await fetch(url, {
+  const { response, finalUrl } = await safeFetch(url, config, {
     headers: {
       'User-Agent': userAgent,
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': 'en-US,en;q=0.9',
     },
     signal,
-    redirect: 'follow',
   });
 
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
   }
 
-  return { html: await response.text(), finalUrl: response.url };
+  const buffer = await readResponseBufferWithLimit(response, MAX_HTML_SIZE);
+  return { html: buffer.toString('utf8'), finalUrl };
 }
 
 /**
@@ -299,7 +304,7 @@ async function extractFromManifest(
 
   try {
     const manifestUrl = `${baseUrl}/manifest.json`;
-    const response = await fetch(manifestUrl, {
+    const { response } = await safeFetch(manifestUrl, config, {
       headers: {
         'User-Agent': config.USER_AGENT,
       },
@@ -307,7 +312,8 @@ async function extractFromManifest(
     });
 
     if (response.ok) {
-      const manifest = (await response.json()) as WebManifest;
+      const buffer = await readResponseBufferWithLimit(response, MAX_MANIFEST_SIZE);
+      const manifest = JSON.parse(buffer.toString('utf8')) as WebManifest;
       if (manifest.icons && Array.isArray(manifest.icons)) {
         for (const icon of manifest.icons) {
           if (icon.src) {
@@ -382,7 +388,7 @@ function resolveUrl(url: string, baseUrl: string): string {
     return url;
   }
 
-  if (url.startsWith('http')) {
+  if (/^https?:\/\//i.test(url)) {
     return url;
   }
 
@@ -421,8 +427,8 @@ export async function fetchBestFavicon(
         buffer = parsed.buffer;
         mimeType = parsed.mimeType;
       } else {
-        // Regular HTTP(S) URL - fetch it
-        const response = await fetch(favicon.url, {
+        // Regular HTTP(S) URL - fetch it with SSRF protection
+        const { response } = await safeFetch(favicon.url, config, {
           headers: {
             'User-Agent': config.USER_AGENT,
           },
@@ -431,8 +437,7 @@ export async function fetchBestFavicon(
 
         if (!response.ok) continue;
 
-        const arrayBuffer = await response.arrayBuffer();
-        buffer = Buffer.from(arrayBuffer);
+        buffer = await readResponseBufferWithLimit(response, config.MAX_IMAGE_SIZE);
       }
 
       // Validate buffer size and that it contains valid image data
