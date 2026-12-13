@@ -1,13 +1,56 @@
 /**
  * SSRF protection utilities
- * Validates URLs, IP literals, DNS resolutions, redirects, and response sizes.
+ * Uses Bun's built-in `node:net` BlockList/isIP and `node:dns/promises` to validate
+ * URLs, IP literals, DNS resolutions, redirects, and response sizes.
  */
 
 import { lookup } from 'node:dns/promises';
+import { BlockList, isIP } from 'node:net';
 import type { AppConfig } from './config';
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Non-globally-routable IPv4 and IPv6 subnets (IANA Special-Purpose Registries).
+ * `BlockList` automatically evaluates IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1`
+ * and `::ffff:7f00:1`) against the IPv4 rules.
+ */
+const PRIVATE_IP_BLOCKLIST = (() => {
+  const blockList = new BlockList();
+
+  // IPv4 non-globally-routable ranges
+  blockList.addSubnet('0.0.0.0', 8, 'ipv4'); // "This" network (RFC 1122)
+  blockList.addSubnet('10.0.0.0', 8, 'ipv4'); // Private-Use (RFC 1918)
+  blockList.addSubnet('100.64.0.0', 10, 'ipv4'); // Shared / CGNAT (RFC 6598)
+  blockList.addSubnet('127.0.0.0', 8, 'ipv4'); // Loopback (RFC 1122)
+  blockList.addSubnet('169.254.0.0', 16, 'ipv4'); // Link-Local / Cloud IMDS (RFC 3927)
+  blockList.addSubnet('172.16.0.0', 12, 'ipv4'); // Private-Use (RFC 1918)
+  blockList.addSubnet('192.0.0.0', 24, 'ipv4'); // IETF Protocol Assignments (RFC 6890)
+  blockList.addSubnet('192.0.2.0', 24, 'ipv4'); // TEST-NET-1 (RFC 5737)
+  blockList.addSubnet('192.168.0.0', 16, 'ipv4'); // Private-Use (RFC 1918)
+  blockList.addSubnet('198.18.0.0', 15, 'ipv4'); // Benchmarking (RFC 2544)
+  blockList.addSubnet('198.51.100.0', 24, 'ipv4'); // TEST-NET-2 (RFC 5737)
+  blockList.addSubnet('203.0.113.0', 24, 'ipv4'); // TEST-NET-3 (RFC 5737)
+  blockList.addSubnet('224.0.0.0', 4, 'ipv4'); // Multicast (RFC 5771)
+  blockList.addSubnet('240.0.0.0', 4, 'ipv4'); // Reserved & Broadcast (RFC 1112)
+
+  // IPv6 non-globally-routable and tunneling/translation ranges
+  blockList.addSubnet('::', 96, 'ipv6'); // Unspecified (::), Loopback (::1), IPv4-compatible
+  blockList.addSubnet('::ffff:0:0:0', 96, 'ipv6'); // IPv4-translated (RFC 2765)
+  blockList.addSubnet('64:ff9b::', 96, 'ipv6'); // NAT64 well-known prefix (RFC 6052)
+  blockList.addSubnet('64:ff9b:1::', 48, 'ipv6'); // NAT64 local-use prefix (RFC 8215)
+  blockList.addSubnet('100::', 64, 'ipv6'); // Discard-Only (RFC 6666)
+  blockList.addSubnet('2001::', 32, 'ipv6'); // Teredo (RFC 4380)
+  blockList.addSubnet('2001:db8::', 32, 'ipv6'); // Documentation (RFC 3849)
+  blockList.addSubnet('2002::', 16, 'ipv6'); // 6to4 (RFC 3056 / deprecated RFC 7526)
+  blockList.addSubnet('fc00::', 7, 'ipv6'); // Unique Local (RFC 4193)
+  blockList.addSubnet('fe80::', 10, 'ipv6'); // Link-Local (RFC 4291)
+  blockList.addSubnet('fec0::', 10, 'ipv6'); // Deprecated Site-Local
+  blockList.addSubnet('ff00::', 8, 'ipv6'); // Multicast (RFC 4291)
+
+  return blockList;
+})();
 
 export interface DnsLookupAddress {
   address: string;
@@ -46,235 +89,6 @@ export class ResponseTooLargeError extends Error {
 }
 
 /**
- * Parse a standard dotted-quad IPv4 address into an unsigned 32-bit integer.
- */
-function parseDottedIpv4(ip: string): number | null {
-  const parts = ip.split('.');
-  if (parts.length !== 4) {
-    return null;
-  }
-
-  let value = 0;
-  for (const part of parts) {
-    if (!/^(0|[1-9]\d{0,2})$/.test(part)) {
-      return null;
-    }
-    const octet = Number(part);
-    if (octet < 0 || octet > 255) {
-      return null;
-    }
-    value = (value * 256 + octet) >>> 0;
-  }
-
-  return value;
-}
-
-/**
- * Parse an IPv4 address, including non-canonical forms (integer, hex, octal, shorthand)
- * by delegating canonicalization to the WHATWG URL parser when appropriate.
- */
-function parseIpv4(input: string): number | null {
-  const direct = parseDottedIpv4(input);
-  if (direct !== null) {
-    return direct;
-  }
-
-  // Only attempt WHATWG numeric/shorthand IPv4 canonicalization for plausible numeric forms
-  if (/^[0-9a-fx.]+$/i.test(input)) {
-    try {
-      const canonical = new URL(`http://${input}/`).hostname;
-      return parseDottedIpv4(canonical);
-    } catch {
-      return null;
-    }
-  }
-
-  return null;
-}
-
-/**
- * Check if a 32-bit unsigned IPv4 address falls within any non-globally-routable range.
- */
-function isPrivateIpv4Number(ip: number): boolean {
-  const u = ip >>> 0;
-  const a = (u >>> 24) & 0xff;
-  const b = (u >>> 16) & 0xff;
-  const c = (u >>> 8) & 0xff;
-
-  if (a === 0) return true; // 0.0.0.0/8 ("this" network)
-  if (a === 10) return true; // 10.0.0.0/8 (RFC 1918)
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (RFC 6598 CGNAT / shared)
-  if (a === 127) return true; // 127.0.0.0/8 (loopback)
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
-  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
-  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
-  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
-  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
-  if (a >= 224) return true; // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved/broadcast)
-
-  return false;
-}
-
-/**
- * Parse an IPv6 literal (with or without surrounding brackets or zone ID) into 8 16-bit groups.
- */
-function parseIpv6(raw: string): number[] | null {
-  let ip = raw.trim().toLowerCase();
-  if (ip.startsWith('[') && ip.endsWith(']')) {
-    ip = ip.slice(1, -1);
-  }
-
-  // Strip optional zone ID (e.g. fe80::1%eth0 or fe80::1%25eth0)
-  const zoneIdx = ip.indexOf('%');
-  if (zoneIdx !== -1) {
-    ip = ip.slice(0, zoneIdx);
-  }
-
-  if (!ip.includes(':')) {
-    return null;
-  }
-
-  // Handle embedded IPv4 suffix (e.g. ::ffff:127.0.0.1)
-  const lastColon = ip.lastIndexOf(':');
-  const tail = ip.slice(lastColon + 1);
-  if (tail.includes('.')) {
-    const ipv4 = parseDottedIpv4(tail);
-    if (ipv4 === null) {
-      return null;
-    }
-    const hi = ((ipv4 >>> 16) & 0xffff).toString(16);
-    const lo = (ipv4 & 0xffff).toString(16);
-    ip = `${ip.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-
-  const doubleColonParts = ip.split('::');
-  if (doubleColonParts.length > 2) {
-    return null;
-  }
-
-  let groups: string[];
-  if (doubleColonParts.length === 2) {
-    const leftPart = doubleColonParts[0] ?? '';
-    const rightPart = doubleColonParts[1] ?? '';
-    const left = leftPart === '' ? [] : leftPart.split(':');
-    const right = rightPart === '' ? [] : rightPart.split(':');
-    const missing = 8 - (left.length + right.length);
-    if (missing < 1) {
-      return null;
-    }
-    groups = [...left, ...Array<string>(missing).fill('0'), ...right];
-  } else {
-    groups = ip.split(':');
-    if (groups.length !== 8) {
-      return null;
-    }
-  }
-
-  const result: number[] = [];
-  for (const group of groups) {
-    if (!/^[0-9a-f]{1,4}$/.test(group)) {
-      return null;
-    }
-    result.push(parseInt(group, 16));
-  }
-
-  return result;
-}
-
-/**
- * Check if a parsed 8-group IPv6 address is non-globally-routable or embeds a private IPv4 address.
- */
-function isPrivateIpv6Groups(g: number[]): boolean {
-  const g0 = g[0] ?? 0;
-  const g1 = g[1] ?? 0;
-  const g2 = g[2] ?? 0;
-  const g3 = g[3] ?? 0;
-  const g4 = g[4] ?? 0;
-  const g5 = g[5] ?? 0;
-  const g6 = g[6] ?? 0;
-  const g7 = g[7] ?? 0;
-
-  // ::/128 (unspecified) and ::1/128 (loopback)
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
-    if (g6 === 0 && (g7 === 0 || g7 === 1)) {
-      return true;
-    }
-    // ::/96 deprecated IPv4-compatible IPv6
-    const embeddedIpv4 = ((g6 << 16) | g7) >>> 0;
-    return isPrivateIpv4Number(embeddedIpv4);
-  }
-
-  // ::ffff:0:0/96 (IPv4-mapped IPv6)
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
-    const embeddedIpv4 = ((g6 << 16) | g7) >>> 0;
-    return isPrivateIpv4Number(embeddedIpv4);
-  }
-
-  // ::ffff:0:0:0/96 (IPv4-translated IPv6)
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
-    const embeddedIpv4 = ((g6 << 16) | g7) >>> 0;
-    return isPrivateIpv4Number(embeddedIpv4);
-  }
-
-  // 64:ff9b::/96 (NAT64 well-known prefix)
-  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
-    const embeddedIpv4 = ((g6 << 16) | g7) >>> 0;
-    return isPrivateIpv4Number(embeddedIpv4);
-  }
-
-  // 64:ff9b:1::/48 (NAT64 local-use prefix)
-  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) {
-    return true;
-  }
-
-  // 100::/64 (discard-only)
-  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) {
-    return true;
-  }
-
-  // 2001:db8::/32 (documentation)
-  if (g0 === 0x2001 && g1 === 0x0db8) {
-    return true;
-  }
-
-  // 2001::/32 (Teredo tunneling - block embedded private IPv4 or Teredo entirely)
-  if (g0 === 0x2001 && g1 === 0x0000) {
-    return true;
-  }
-
-  // 2002::/16 (6to4 - inspect embedded IPv4 address)
-  if (g0 === 0x2002) {
-    const embeddedIpv4 = ((g1 << 16) | g2) >>> 0;
-    return isPrivateIpv4Number(embeddedIpv4);
-  }
-
-  // fc00::/7 (Unique Local Address: fc00:: - fdff::)
-  if ((g0 & 0xfe00) === 0xfc00) {
-    return true;
-  }
-
-  // fe80::/10 (Link-local: fe80:: - febf::)
-  if ((g0 & 0xffc0) === 0xfe80) {
-    return true;
-  }
-
-  // fec0::/10 (Deprecated site-local)
-  if ((g0 & 0xffc0) === 0xfec0) {
-    return true;
-  }
-
-  // ff00::/8 (Multicast)
-  if ((g0 & 0xff00) === 0xff00) {
-    return true;
-  }
-
-  return false;
-}
-
-/**
  * Strip IPv6 brackets and trailing dots, lowercase, and trim.
  */
 function normalizeHost(hostname: string): string {
@@ -289,6 +103,33 @@ function normalizeHost(hostname: string): string {
 }
 
 /**
+ * Parse an IPv4 or IPv6 literal using `node:net` `isIP()`, with WHATWG URL
+ * canonicalization for non-standard numeric/shorthand IPv4 forms (e.g. `2130706433`, `127.1`).
+ */
+function parseIpLiteral(normalized: string): { ip: string; type: 'ipv4' | 'ipv6' } | null {
+  const family = isIP(normalized);
+  if (family === 4) {
+    return { ip: normalized, type: 'ipv4' };
+  }
+  if (family === 6) {
+    return { ip: normalized, type: 'ipv6' };
+  }
+
+  if (/^[0-9a-fx.]+$/i.test(normalized)) {
+    try {
+      const canonical = new URL(`http://${normalized}/`).hostname;
+      if (isIP(canonical) === 4) {
+        return { ip: canonical, type: 'ipv4' };
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Check whether a hostname or IP address is a private, loopback, link-local,
  * metadata, or otherwise non-globally-routable destination.
  */
@@ -298,7 +139,6 @@ export function isPrivateIp(hostnameOrIp: string): boolean {
     return true;
   }
 
-  // Reserved / internal hostnames
   if (
     normalized === 'localhost' ||
     normalized.endsWith('.localhost') ||
@@ -310,27 +150,12 @@ export function isPrivateIp(hostnameOrIp: string): boolean {
     return true;
   }
 
-  // Check IPv6 literal
-  const ipv6 = parseIpv6(normalized);
-  if (ipv6 !== null) {
-    return isPrivateIpv6Groups(ipv6);
-  }
-
-  // Check IPv4 literal (including canonicalization of numeric/shorthand forms)
-  const ipv4 = parseIpv4(normalized);
-  if (ipv4 !== null) {
-    return isPrivateIpv4Number(ipv4);
+  const parsedIp = parseIpLiteral(normalized);
+  if (parsedIp) {
+    return PRIVATE_IP_BLOCKLIST.check(parsedIp.ip, parsedIp.type);
   }
 
   return false;
-}
-
-/**
- * Check whether a hostname is an IPv4 or IPv6 literal.
- */
-function isIpLiteral(hostname: string): boolean {
-  const normalized = normalizeHost(hostname);
-  return parseIpv6(normalized) !== null || parseIpv4(normalized) !== null;
 }
 
 /**
@@ -422,9 +247,9 @@ export async function resolveAndValidateUrl(
   }
 
   // If the host is not already an IP literal, resolve DNS and verify every returned IP
-  if (!isIpLiteral(parsed.hostname)) {
+  const hostname = normalizeHost(parsed.hostname);
+  if (!parseIpLiteral(hostname)) {
     const lookupFn: DnsLookupFn = options.dnsLookup ?? lookup;
-    const hostname = normalizeHost(parsed.hostname);
     let addresses: DnsLookupAddress[];
     try {
       addresses = await raceWithAbort(lookupFn(hostname, { all: true }), options.signal);
