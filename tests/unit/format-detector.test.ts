@@ -134,6 +134,11 @@ describe('Format Detector Utilities', () => {
       const buffer = Buffer.from('<!-- comment --><svg>');
       expect(isSvg(buffer)).toBe(true);
     });
+
+    test('should return false for non-SVG XML documents', () => {
+      const xmlBuffer = Buffer.from('<?xml version="1.0" encoding="UTF-8"?><secret>token</secret>');
+      expect(isSvg(xmlBuffer)).toBe(false);
+    });
   });
 
   describe('isGif', () => {

@@ -7,8 +7,8 @@
  * Check if buffer contains SVG data
  */
 export function isSvg(buffer: Buffer): boolean {
-  const header = buffer.toString('utf8', 0, 100).toLowerCase();
-  return header.includes('<svg') || header.includes('<?xml');
+  const header = buffer.toString('utf8', 0, 1024).toLowerCase();
+  return header.includes('<svg');
 }
 
 export function isIco(buffer: Buffer): boolean {
