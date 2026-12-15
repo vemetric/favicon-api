@@ -10,10 +10,11 @@ import type { AppConfig } from './config';
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const EMPTY_DNS_ERROR_CODES = new Set(['ENODATA', 'ENOTFOUND']);
 
 // Non-blocking c-ares DNS resolver settings (avoids blocking getaddrinfo() threadpool saturation)
 const DNS_QUERY_TIMEOUT_MS = 2_000;
-const DNS_CACHE_TTL_MS = 30_000;
+const DNS_CACHE_MAX_TTL_MS = 30_000;
 const DNS_CACHE_MAX_ENTRIES = 5_000;
 
 /**
@@ -212,6 +213,17 @@ async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal | null
   });
 }
 
+export interface AsyncDnsResolver {
+  resolve4(
+    hostname: string,
+    options: { ttl: true }
+  ): Promise<Array<{ address: string; ttl: number }>>;
+  resolve6(
+    hostname: string,
+    options: { ttl: true }
+  ): Promise<Array<{ address: string; ttl: number }>>;
+}
+
 const dnsResolver = new Resolver({ timeout: DNS_QUERY_TIMEOUT_MS, tries: 1 });
 const dnsCache = new Map<string, { addresses: string[]; expiresAt: number }>();
 const inFlightDns = new Map<string, Promise<string[]>>();
@@ -224,11 +236,22 @@ export function clearDnsCache(): void {
   inFlightDns.clear();
 }
 
+function getDnsErrorCode(error: unknown): string | undefined {
+  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+    return error.code;
+  }
+  return undefined;
+}
+
 /**
  * Resolve A and AAAA records via non-blocking c-ares DNS with in-flight deduplication
- * and a short bounded TTL cache.
+ * and bounded caching capped to the records' actual DNS TTL.
+ * Fails closed if either address family errors with anything other than ENODATA / ENOTFOUND.
  */
-async function resolveHostname(hostname: string): Promise<string[]> {
+export async function resolveHostname(
+  hostname: string,
+  resolver: AsyncDnsResolver = dnsResolver
+): Promise<string[]> {
   const cached = dnsCache.get(hostname);
   if (cached) {
     if (cached.expiresAt > Date.now()) {
@@ -243,24 +266,51 @@ async function resolveHostname(hostname: string): Promise<string[]> {
   }
 
   const pending = Promise.allSettled([
-    dnsResolver.resolve4(hostname),
-    dnsResolver.resolve6(hostname),
+    resolver.resolve4(hostname, { ttl: true }),
+    resolver.resolve6(hostname, { ttl: true }),
   ])
-    .then(([v4, v6]) => {
-      const addresses = [
-        ...(v4.status === 'fulfilled' ? v4.value : []),
-        ...(v6.status === 'fulfilled' ? v6.value : []),
-      ];
+    .then((results) => {
+      const addresses: string[] = [];
+      let minTtlSeconds = Infinity;
+
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          const code = getDnsErrorCode(result.reason);
+          if (!code || !EMPTY_DNS_ERROR_CODES.has(code)) {
+            throw new Error(`Failed to resolve hostname: ${hostname}`);
+          }
+          continue;
+        }
+
+        for (const record of result.value) {
+          addresses.push(record.address);
+          if (typeof record.ttl === 'number' && Number.isFinite(record.ttl)) {
+            minTtlSeconds = Math.min(minTtlSeconds, record.ttl);
+          } else {
+            minTtlSeconds = 0;
+          }
+        }
+      }
+
       if (addresses.length === 0) {
         throw new Error(`Failed to resolve hostname: ${hostname}`);
       }
-      if (dnsCache.size >= DNS_CACHE_MAX_ENTRIES && !dnsCache.has(hostname)) {
-        const oldestKey = dnsCache.keys().next().value;
-        if (oldestKey !== undefined) {
-          dnsCache.delete(oldestKey);
+
+      const ttlMs =
+        Number.isFinite(minTtlSeconds) && minTtlSeconds > 0
+          ? Math.min(minTtlSeconds * 1000, DNS_CACHE_MAX_TTL_MS)
+          : 0;
+
+      if (ttlMs > 0) {
+        if (dnsCache.size >= DNS_CACHE_MAX_ENTRIES && !dnsCache.has(hostname)) {
+          const oldestKey = dnsCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            dnsCache.delete(oldestKey);
+          }
         }
+        dnsCache.set(hostname, { addresses, expiresAt: Date.now() + ttlMs });
       }
-      dnsCache.set(hostname, { addresses, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
+
       return addresses;
     })
     .finally(() => {

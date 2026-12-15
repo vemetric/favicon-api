@@ -14,9 +14,11 @@ import {
   isPrivateIp,
   readResponseBufferWithLimit,
   resolveAndValidateUrl,
+  resolveHostname,
   ResponseTooLargeError,
   safeFetch,
   SsrfError,
+  type AsyncDnsResolver,
   type DnsLookupFn,
 } from '../../src/lib/ssrf';
 import { queryParamsSchema } from '../../src/lib/validators';
@@ -597,5 +599,93 @@ describe('End-to-end SSRF protection on routes and favicon fetching', () => {
 
     expect(result?.url).toBe('https://93.184.216.34/favicon.svg');
     expect(cancelled).toBe(true);
+  });
+});
+
+describe('resolveHostname', () => {
+  test('combines A and AAAA records, deduplicates in-flight lookups, and caches positive TTLs', async () => {
+    let resolve4Calls = 0;
+    let resolve6Calls = 0;
+    const resolver: AsyncDnsResolver = {
+      resolve4: async () => {
+        resolve4Calls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return [{ address: '93.184.216.34', ttl: 60 }];
+      },
+      resolve6: async () => {
+        resolve6Calls += 1;
+        return [{ address: '2606:2800:220:1:248:1893:25c8:1946', ttl: 60 }];
+      },
+    };
+
+    const concurrent = await Promise.all(
+      Array.from({ length: 4 }, () => resolveHostname('shared.example', resolver))
+    );
+    expect(resolve4Calls).toBe(1);
+    expect(resolve6Calls).toBe(1);
+    for (const addrs of concurrent) {
+      expect(addrs).toEqual(['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946']);
+    }
+
+    // Subsequent lookup hits the cache
+    expect(await resolveHostname('shared.example', resolver)).toEqual([
+      '93.184.216.34',
+      '2606:2800:220:1:248:1893:25c8:1946',
+    ]);
+    expect(resolve4Calls).toBe(1);
+    expect(resolve6Calls).toBe(1);
+  });
+
+  test('supports IPv4-only and IPv6-only hosts when the other family returns ENODATA or ENOTFOUND', async () => {
+    const v4Only: AsyncDnsResolver = {
+      resolve4: async () => [{ address: '93.184.216.34', ttl: 30 }],
+      resolve6: async () => {
+        throw Object.assign(new Error('no AAAA'), { code: 'ENODATA' });
+      },
+    };
+    const v6Only: AsyncDnsResolver = {
+      resolve4: async () => {
+        throw Object.assign(new Error('no A'), { code: 'ENOTFOUND' });
+      },
+      resolve6: async () => [{ address: '2606:2800:220:1:248:1893:25c8:1946', ttl: 30 }],
+    };
+
+    expect(await resolveHostname('v4-only.example', v4Only)).toEqual(['93.184.216.34']);
+    expect(await resolveHostname('v6-only.example', v6Only)).toEqual([
+      '2606:2800:220:1:248:1893:25c8:1946',
+    ]);
+  });
+
+  test('does not cache records with TTL 0', async () => {
+    let calls = 0;
+    const resolver: AsyncDnsResolver = {
+      resolve4: async () => {
+        calls += 1;
+        return [{ address: '93.184.216.34', ttl: 0 }];
+      },
+      resolve6: async () => {
+        throw Object.assign(new Error('no AAAA'), { code: 'ENODATA' });
+      },
+    };
+
+    await resolveHostname('zero-ttl.example', resolver);
+    await resolveHostname('zero-ttl.example', resolver);
+    expect(calls).toBe(2);
+  });
+
+  test('fails closed when either address family fails with a non-ENODATA/ENOTFOUND error', async () => {
+    for (const code of ['ETIMEOUT', 'ESERVFAIL', 'EREFUSED']) {
+      clearDnsCache();
+      const resolver: AsyncDnsResolver = {
+        resolve4: async () => [{ address: '93.184.216.34', ttl: 60 }],
+        resolve6: async () => {
+          throw Object.assign(new Error(code), { code });
+        },
+      };
+
+      await expect(resolveHostname(`partial-${code}.example`, resolver)).rejects.toThrow(
+        'Failed to resolve hostname'
+      );
+    }
   });
 });
