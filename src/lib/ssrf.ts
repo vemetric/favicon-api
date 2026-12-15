@@ -1,34 +1,20 @@
 /**
  * SSRF protection utilities
- * Uses Bun's built-in `node:net` BlockList/isIP, `node:dns/promises`, and `node:http`/`node:https`
- * DNS-pinned sockets to validate URLs, IP literals, DNS resolutions, redirects, and response sizes.
+ * Uses Bun's built-in `node:net` BlockList/isIP, non-blocking `node:dns/promises` Resolver,
+ * and native `fetch()` with manual redirect validation and response size limits.
  */
 
 import { Resolver } from 'node:dns/promises';
-import http from 'node:http';
-import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
-import { Readable, type Transform } from 'node:stream';
-import zlib from 'node:zlib';
 import type { AppConfig } from './config';
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
-const NULL_BODY_STATUS_CODES = new Set([101, 204, 205, 304]);
 
 // Non-blocking c-ares DNS resolver settings (avoids blocking getaddrinfo() threadpool saturation)
 const DNS_QUERY_TIMEOUT_MS = 2_000;
-const DNS_IPV6_GRACE_MS = 500;
+const DNS_CACHE_TTL_MS = 30_000;
 const DNS_CACHE_MAX_ENTRIES = 5_000;
-const DNS_CACHE_MIN_TTL_MS = 5_000;
-const DNS_CACHE_MAX_TTL_MS = 30_000;
-const DNS_NEGATIVE_CACHE_TTL_MS = 5_000;
-
-const TRANSIENT_DNS_ERROR_CODES = new Set(['ETIMEOUT', 'TIMEOUT', 'ECANCELLED', 'CANCELLED']);
-
-// Capture the native fetch reference at module load so unit tests that stub
-// `globalThis.fetch` continue to work while production uses DNS-pinned sockets.
-const NATIVE_FETCH = globalThis.fetch;
 
 /**
  * Non-globally-routable IPv4 and IPv6 subnets (IANA Special-Purpose Registries).
@@ -71,17 +57,7 @@ const PRIVATE_IP_BLOCKLIST = (() => {
   return blockList;
 })();
 
-export interface DnsLookupAddress {
-  address: string;
-  family: number;
-}
-
-export type DnsLookupFn = (hostname: string, options: { all: true }) => Promise<DnsLookupAddress[]>;
-
-export interface ValidatedTarget {
-  url: URL;
-  addresses: DnsLookupAddress[];
-}
+export type DnsLookupFn = (hostname: string) => Promise<string[]>;
 
 export interface SafeFetchOptions extends Omit<RequestInit, 'redirect'> {
   dnsLookup?: DnsLookupFn;
@@ -236,203 +212,71 @@ async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal | null
   });
 }
 
-export interface DnsRecordWithTtl {
-  address: string;
-  ttl: number;
-}
-
-export interface AsyncDnsResolver {
-  resolve4(hostname: string, options: { ttl: true }): Promise<DnsRecordWithTtl[]>;
-  resolve6(hostname: string, options: { ttl: true }): Promise<DnsRecordWithTtl[]>;
-}
-
-interface DnsCacheEntry {
-  addresses?: DnsLookupAddress[];
-  error?: string;
-  expiresAt: number;
-}
-
-const defaultDnsResolver = new Resolver({ timeout: DNS_QUERY_TIMEOUT_MS, tries: 1 });
-const dnsCache = new Map<string, DnsCacheEntry>();
-const inFlightDnsLookups = new Map<string, Promise<DnsLookupAddress[]>>();
+const dnsResolver = new Resolver({ timeout: DNS_QUERY_TIMEOUT_MS, tries: 1 });
+const dnsCache = new Map<string, { addresses: string[]; expiresAt: number }>();
+const inFlightDns = new Map<string, Promise<string[]>>();
 
 /**
  * Clear the in-memory DNS cache (useful for tests).
  */
 export function clearDnsCache(): void {
   dnsCache.clear();
-  inFlightDnsLookups.clear();
-}
-
-function getDnsErrorCode(error: unknown): string | undefined {
-  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
-    return error.code;
-  }
-  return undefined;
-}
-
-function setBoundedCacheEntry(
-  cache: Map<string, DnsCacheEntry>,
-  hostname: string,
-  entry: DnsCacheEntry
-): void {
-  if (cache.size >= DNS_CACHE_MAX_ENTRIES && !cache.has(hostname)) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey !== undefined) {
-      cache.delete(oldestKey);
-    }
-  }
-  cache.set(hostname, entry);
+  inFlightDns.clear();
 }
 
 /**
- * Resolve A and AAAA records via non-blocking c-ares DNS (avoiding `dns.lookup`
- * blocking `getaddrinfo()` threadpool starvation). Returns IPv4 records before IPv6.
+ * Resolve A and AAAA records via non-blocking c-ares DNS with in-flight deduplication
+ * and a short bounded TTL cache.
  */
-export async function resolveHostRecords(
-  hostname: string,
-  resolver: AsyncDnsResolver = defaultDnsResolver,
-  ipv6GraceMs: number = DNS_IPV6_GRACE_MS
-): Promise<{ addresses: DnsLookupAddress[]; ttlMs: number }> {
-  const v4Promise = resolver
-    .resolve4(hostname, { ttl: true })
-    .then((records) => ({ ok: true as const, records }))
-    .catch((error: unknown) => ({ ok: false as const, error }));
+async function resolveHostname(hostname: string): Promise<string[]> {
+  const cached = dnsCache.get(hostname);
+  if (cached) {
+    if (cached.expiresAt > Date.now()) {
+      return cached.addresses;
+    }
+    dnsCache.delete(hostname);
+  }
 
-  const v6Promise = resolver
-    .resolve6(hostname, { ttl: true })
-    .then((records) => ({ ok: true as const, records }))
-    .catch((error: unknown) => ({ ok: false as const, error }));
+  const existing = inFlightDns.get(hostname);
+  if (existing) {
+    return existing;
+  }
 
-  // If IPv4 resolves first with records, wait at most `ipv6GraceMs` for IPv6 so
-  // broken nameservers that silently drop AAAA queries do not burn the request budget.
-  const v4Result = await v4Promise;
-  let v6Result: { ok: true; records: DnsRecordWithTtl[] } | { ok: false; error: unknown };
-  if (v4Result.ok && v4Result.records.length > 0 && ipv6GraceMs >= 0) {
-    let graceTimer: ReturnType<typeof setTimeout> | undefined;
-    v6Result = await Promise.race([
-      v6Promise,
-      new Promise<{ ok: false; error: unknown }>((resolve) => {
-        graceTimer = setTimeout(
-          () =>
-            resolve({
-              ok: false,
-              error: Object.assign(new Error('AAAA grace timeout'), { code: 'ETIMEOUT' }),
-            }),
-          ipv6GraceMs
-        );
-      }),
-    ]).finally(() => {
-      if (graceTimer !== undefined) {
-        clearTimeout(graceTimer);
+  const pending = Promise.allSettled([
+    dnsResolver.resolve4(hostname),
+    dnsResolver.resolve6(hostname),
+  ])
+    .then(([v4, v6]) => {
+      const addresses = [
+        ...(v4.status === 'fulfilled' ? v4.value : []),
+        ...(v6.status === 'fulfilled' ? v6.value : []),
+      ];
+      if (addresses.length === 0) {
+        throw new Error(`Failed to resolve hostname: ${hostname}`);
       }
+      if (dnsCache.size >= DNS_CACHE_MAX_ENTRIES && !dnsCache.has(hostname)) {
+        const oldestKey = dnsCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          dnsCache.delete(oldestKey);
+        }
+      }
+      dnsCache.set(hostname, { addresses, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
+      return addresses;
+    })
+    .finally(() => {
+      inFlightDns.delete(hostname);
     });
-  } else {
-    v6Result = await v6Promise;
-  }
 
-  const addresses: DnsLookupAddress[] = [];
-  let minTtlSeconds = Infinity;
+  // Prevent unhandledRejection if all callers abort before the shared lookup settles
+  pending.catch(() => {});
 
-  if (v4Result.ok) {
-    for (const record of v4Result.records) {
-      addresses.push({ address: record.address, family: 4 });
-      if (Number.isFinite(record.ttl) && record.ttl > 0) {
-        minTtlSeconds = Math.min(minTtlSeconds, record.ttl);
-      }
-    }
-  }
-
-  if (v6Result.ok) {
-    for (const record of v6Result.records) {
-      addresses.push({ address: record.address, family: 6 });
-      if (Number.isFinite(record.ttl) && record.ttl > 0) {
-        minTtlSeconds = Math.min(minTtlSeconds, record.ttl);
-      }
-    }
-  }
-
-  if (addresses.length === 0) {
-    const v4Code = v4Result.ok ? undefined : getDnsErrorCode(v4Result.error);
-    const v6Code = v6Result.ok ? undefined : getDnsErrorCode(v6Result.error);
-    const isTransient =
-      (v4Code !== undefined && TRANSIENT_DNS_ERROR_CODES.has(v4Code)) ||
-      (v6Code !== undefined && TRANSIENT_DNS_ERROR_CODES.has(v6Code));
-
-    const error = new Error(`Failed to resolve hostname: ${hostname}`) as NodeJS.ErrnoException;
-    error.code = isTransient ? 'ETIMEOUT' : (v4Code ?? v6Code ?? 'ENOTFOUND');
-    throw error;
-  }
-
-  const rawTtlMs = Number.isFinite(minTtlSeconds) ? minTtlSeconds * 1000 : DNS_CACHE_MAX_TTL_MS;
-  const ttlMs = Math.min(Math.max(rawTtlMs, DNS_CACHE_MIN_TTL_MS), DNS_CACHE_MAX_TTL_MS);
-
-  return { addresses, ttlMs };
+  inFlightDns.set(hostname, pending);
+  return pending;
 }
-
-/**
- * Create a cached, in-flight-deduplicated async DNS lookup function backed by `resolveHostRecords`.
- */
-export function createCachedDnsLookup(
-  resolver: AsyncDnsResolver = defaultDnsResolver,
-  ipv6GraceMs: number = DNS_IPV6_GRACE_MS,
-  cache: Map<string, DnsCacheEntry> = dnsCache,
-  inFlight: Map<string, Promise<DnsLookupAddress[]>> = inFlightDnsLookups
-): (hostname: string) => Promise<DnsLookupAddress[]> {
-  return (hostname: string): Promise<DnsLookupAddress[]> => {
-    const now = Date.now();
-    const cached = cache.get(hostname);
-    if (cached) {
-      if (cached.expiresAt > now) {
-        if (cached.addresses) {
-          return Promise.resolve(cached.addresses);
-        }
-        if (cached.error) {
-          return Promise.reject(new Error(cached.error));
-        }
-      } else {
-        cache.delete(hostname);
-      }
-    }
-
-    const existing = inFlight.get(hostname);
-    if (existing) {
-      return existing;
-    }
-
-    const pending = resolveHostRecords(hostname, resolver, ipv6GraceMs)
-      .then(({ addresses, ttlMs }) => {
-        setBoundedCacheEntry(cache, hostname, { addresses, expiresAt: Date.now() + ttlMs });
-        return addresses;
-      })
-      .catch((error: unknown) => {
-        const code = getDnsErrorCode(error);
-        if (code && !TRANSIENT_DNS_ERROR_CODES.has(code)) {
-          setBoundedCacheEntry(cache, hostname, {
-            error: `Failed to resolve hostname: ${hostname}`,
-            expiresAt: Date.now() + DNS_NEGATIVE_CACHE_TTL_MS,
-          });
-        }
-        throw error;
-      })
-      .finally(() => {
-        inFlight.delete(hostname);
-      });
-
-    // Prevent unhandledRejection if all callers abort before the shared lookup settles
-    pending.catch(() => {});
-
-    inFlight.set(hostname, pending);
-    return pending;
-  };
-}
-
-const cachedAsyncDnsLookup = createCachedDnsLookup();
 
 /**
  * Validate a URL's protocol, hostname, and (when blockPrivateIps is enabled)
  * verify that all DNS-resolved IP addresses are globally routable.
- * Returns both the parsed URL and the validated IP address list for socket pinning.
  */
 export async function resolveAndValidateUrl(
   url: string,
@@ -441,7 +285,7 @@ export async function resolveAndValidateUrl(
     dnsLookup?: DnsLookupFn;
     signal?: AbortSignal | null;
   }
-): Promise<ValidatedTarget> {
+): Promise<URL> {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -458,7 +302,7 @@ export async function resolveAndValidateUrl(
   }
 
   if (!options.blockPrivateIps) {
-    return { url: parsed, addresses: [] };
+    return parsed;
   }
 
   if (isPrivateIp(parsed.hostname)) {
@@ -466,23 +310,19 @@ export async function resolveAndValidateUrl(
   }
 
   const hostname = normalizeHost(parsed.hostname);
-  const literal = parseIpLiteral(hostname);
-  if (literal) {
-    return {
-      url: parsed,
-      addresses: [{ address: literal.ip, family: literal.type === 'ipv4' ? 4 : 6 }],
-    };
+  if (parseIpLiteral(hostname)) {
+    return parsed;
   }
 
   if (options.signal?.aborted) {
     throw options.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
   }
 
-  let addresses: DnsLookupAddress[];
+  let addresses: string[];
   try {
     const lookupPromise = options.dnsLookup
-      ? options.dnsLookup(hostname, { all: true })
-      : cachedAsyncDnsLookup(hostname);
+      ? options.dnsLookup(hostname)
+      : resolveHostname(hostname);
     addresses = await raceWithAbort(lookupPromise, options.signal);
   } catch (error) {
     if (options.signal?.aborted) {
@@ -496,264 +336,19 @@ export async function resolveAndValidateUrl(
     throw new Error(`No DNS records found for hostname: ${hostname}`);
   }
 
-  for (const entry of addresses) {
-    if (isPrivateIp(entry.address)) {
+  for (const address of addresses) {
+    if (isPrivateIp(address)) {
       throw new SsrfError('Hostname resolved to a private or reserved IP address');
     }
   }
 
-  return { url: parsed, addresses };
-}
-
-/**
- * Build a pinned `lookup` callback for `node:http` / `node:https` that only returns
- * the pre-validated IP address(es), preventing DNS rebinding (TOCTOU) between
- * validation and socket connection while preserving `Host` and TLS SNI verification.
- */
-function createPinnedLookup(addresses: DnsLookupAddress[]): http.RequestOptions['lookup'] {
-  return ((
-    _hostname: string,
-    optionsOrCb: unknown,
-    maybeCb?: (err: NodeJS.ErrnoException | null, address: unknown, family?: number) => void
-  ) => {
-    const first = addresses[0];
-    if (!first) {
-      const err = new Error('No validated IP addresses available') as NodeJS.ErrnoException;
-      if (typeof optionsOrCb === 'function') {
-        (optionsOrCb as (e: NodeJS.ErrnoException) => void)(err);
-      } else if (maybeCb) {
-        maybeCb(err, undefined);
-      }
-      return;
-    }
-
-    if (typeof optionsOrCb === 'function') {
-      (optionsOrCb as (e: null, addr: string, fam: number) => void)(
-        null,
-        first.address,
-        first.family
-      );
-      return;
-    }
-
-    const opts = optionsOrCb as { all?: boolean; family?: number } | undefined;
-    if (opts?.all) {
-      const filtered =
-        opts.family === 4 || opts.family === 6
-          ? addresses.filter((entry) => entry.family === opts.family)
-          : addresses;
-      const result = filtered.length > 0 ? filtered : addresses;
-      maybeCb?.(null, result);
-      return;
-    }
-
-    const matched =
-      opts?.family === 4 || opts?.family === 6
-        ? (addresses.find((entry) => entry.family === opts.family) ?? first)
-        : first;
-    maybeCb?.(null, matched.address, matched.family);
-  }) as http.RequestOptions['lookup'];
-}
-
-/**
- * Wrap a Node `Readable` HTTP response stream with optional decompression and safe
- * error/abort propagation so upstream socket resets or corrupt compressed bodies
- * never trigger unhandled `'error'` events or leak underlying sockets.
- */
-export function wrapNodeResponseStream(
-  res: Readable,
-  encoding: string,
-  responseHeaders: Headers,
-  signal?: AbortSignal,
-  onAbortExtra?: () => void
-): ReadableStream<Uint8Array> {
-  let bodyStream: Readable = res;
-  let decompressor: Transform | null = null;
-
-  if (encoding === 'gzip' || encoding === 'x-gzip') {
-    decompressor = zlib.createGunzip();
-  } else if (encoding === 'br') {
-    decompressor = zlib.createBrotliDecompress();
-  } else if (encoding === 'deflate') {
-    decompressor = zlib.createInflate();
-  }
-
-  if (decompressor) {
-    responseHeaders.delete('content-encoding');
-    responseHeaders.delete('content-length');
-
-    const activeDecompressor = decompressor;
-    // Forward upstream errors to the decompressor and prevent unhandled `'error'` crashes on `res`
-    res.on('error', (err) => {
-      if (!activeDecompressor.destroyed) {
-        activeDecompressor.destroy(err);
-      }
-    });
-    res.on('aborted', () => {
-      if (!activeDecompressor.destroyed) {
-        activeDecompressor.destroy(new Error('Response aborted'));
-      }
-    });
-    // Ensure early decompressor close/error/cancellation destroys the underlying HTTP response socket
-    activeDecompressor.on('close', () => {
-      if (!res.destroyed) {
-        res.destroy();
-      }
-    });
-
-    res.pipe(activeDecompressor);
-    bodyStream = activeDecompressor;
-  } else {
-    res.on('aborted', () => {
-      if (!res.destroyed) {
-        res.destroy(new Error('Response aborted'));
-      }
-    });
-  }
-
-  // Guard against unhandled `'error'` events when a Response body is never consumed
-  bodyStream.on('error', () => {});
-
-  if (signal) {
-    const onAbort = () => {
-      const rawReason = signal.reason;
-      const reason =
-        rawReason instanceof Error
-          ? rawReason
-          : new DOMException('The operation was aborted.', 'AbortError');
-      if (!bodyStream.destroyed) {
-        bodyStream.destroy(reason);
-      }
-      if (!res.destroyed) {
-        res.destroy(reason);
-      }
-      onAbortExtra?.();
-    };
-
-    if (signal.aborted) {
-      onAbort();
-    } else {
-      signal.addEventListener('abort', onAbort, { once: true });
-      bodyStream.once('close', () => signal.removeEventListener('abort', onAbort));
-    }
-  }
-
-  return Readable.toWeb(bodyStream) as unknown as ReadableStream<Uint8Array>;
-}
-
-/**
- * Perform a single HTTP(S) request using `node:http` / `node:https` pinned to
- * the pre-validated IP addresses, returning a standard Web `Response`.
- */
-export function pinnedNodeFetch(
-  targetUrl: URL,
-  addresses: DnsLookupAddress[],
-  init: Omit<RequestInit, 'redirect'> = {}
-): Promise<Response> {
-  return new Promise<Response>((resolve, reject) => {
-    const signal = init.signal ?? undefined;
-    if (signal?.aborted) {
-      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
-      return;
-    }
-
-    let settled = false;
-    const settleResolve = (value: Response) => {
-      if (!settled) {
-        settled = true;
-        resolve(value);
-      }
-    };
-    const settleReject = (error: unknown) => {
-      if (!settled) {
-        settled = true;
-        reject(error);
-      }
-    };
-
-    const headersObj: Record<string, string> = {};
-    if (init.headers) {
-      new Headers(init.headers).forEach((value, key) => {
-        headersObj[key] = value;
-      });
-    }
-    if (!('accept-encoding' in headersObj)) {
-      headersObj['accept-encoding'] = 'gzip, deflate, br';
-    }
-
-    const transport = targetUrl.protocol === 'https:' ? https : http;
-    const req = transport.request(
-      targetUrl,
-      {
-        method: init.method ?? 'GET',
-        headers: headersObj,
-        signal,
-        // Disable keep-alive socket pooling across thousands of arbitrary third-party hosts
-        // so sockets close immediately on finish/cancel and `lookup` always enforces pinned IPs.
-        agent: false,
-        lookup: addresses.length > 0 ? createPinnedLookup(addresses) : undefined,
-      },
-      (res) => {
-        const status = res.statusCode ?? 500;
-        const responseHeaders = new Headers();
-        for (const [key, value] of Object.entries(res.headers)) {
-          if (value === undefined) continue;
-          if (Array.isArray(value)) {
-            for (const item of value) {
-              responseHeaders.append(key, item);
-            }
-          } else {
-            responseHeaders.append(key, value);
-          }
-        }
-
-        if (NULL_BODY_STATUS_CODES.has(status) || REDIRECT_STATUS_CODES.has(status)) {
-          res.on('error', () => {});
-          res.destroy();
-          settleResolve(
-            new Response(null, {
-              status,
-              statusText: res.statusMessage ?? '',
-              headers: responseHeaders,
-            })
-          );
-          return;
-        }
-
-        const encoding = (res.headers['content-encoding'] ?? '').toLowerCase().trim();
-        const webStream = wrapNodeResponseStream(res, encoding, responseHeaders, signal, () => {
-          if (!req.destroyed) {
-            req.destroy();
-          }
-        });
-
-        settleResolve(
-          new Response(webStream, {
-            status,
-            statusText: res.statusMessage ?? '',
-            headers: responseHeaders,
-          })
-        );
-      }
-    );
-
-    req.on('error', (error) => {
-      if (signal?.aborted) {
-        settleReject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
-        return;
-      }
-      settleReject(error);
-    });
-
-    req.end();
-  });
+  return parsed;
 }
 
 /**
  * Perform an outbound HTTP(S) fetch with SSRF protection:
  * - Enforces HTTP/HTTPS protocol on initial URL and every redirect hop
- * - Enforces private IP and DNS resolution checks when BLOCK_PRIVATE_IPS is enabled
- * - Pins the socket to validated IPs to prevent DNS rebinding (TOCTOU)
+ * - Enforces private IP and non-blocking DNS resolution checks when BLOCK_PRIVATE_IPS is enabled
  * - Follows redirects manually up to MAX_REDIRECTS, re-validating every hop
  */
 export async function safeFetch(
@@ -770,19 +365,16 @@ export async function safeFetch(
       throw fetchInit.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
     }
 
-    const { url: validatedUrl, addresses } = await resolveAndValidateUrl(currentUrl, {
+    await resolveAndValidateUrl(currentUrl, {
       blockPrivateIps: config.BLOCK_PRIVATE_IPS,
       dnsLookup,
       signal: fetchInit.signal,
     });
 
-    const usePinnedSocket = config.BLOCK_PRIVATE_IPS && globalThis.fetch === NATIVE_FETCH;
-    const response = usePinnedSocket
-      ? await pinnedNodeFetch(validatedUrl, addresses, fetchInit)
-      : await fetch(currentUrl, {
-          ...fetchInit,
-          redirect: 'manual',
-        });
+    const response = await fetch(currentUrl, {
+      ...fetchInit,
+      redirect: 'manual',
+    });
 
     if (REDIRECT_STATUS_CODES.has(response.status)) {
       const location = response.headers.get('location');
