@@ -27,8 +27,19 @@ import {
 import { resolveDomainMapping } from './lib/domain-mappings';
 import { SsrfError } from './lib/ssrf';
 
+/**
+ * Create a zero-copy Uint8Array view over a Node/Bun Buffer for Hono responses.
+ */
+function toResponseBody(buf: Buffer): Uint8Array<ArrayBuffer> {
+  if (buf.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  return new Uint8Array(buf);
+}
+
 export function createApp(config: AppConfig) {
   const app = new Hono();
+  const schema = queryParamsSchema(config.BLOCK_PRIVATE_IPS);
 
   // CORS middleware
   app.use(
@@ -77,7 +88,6 @@ export function createApp(config: AppConfig) {
 
     // If there are query params but no URL, return fallback image
     try {
-      const schema = queryParamsSchema(config.BLOCK_PRIVATE_IPS);
       const parseResult = schema.safeParse({
         url: undefined, // No URL provided
         response: c.req.query('response'),
@@ -117,7 +127,6 @@ export function createApp(config: AppConfig) {
       const urlParam = resolveDomainMapping(rawUrlParam);
 
       // Validate query parameters with Zod
-      const schema = queryParamsSchema(config.BLOCK_PRIVATE_IPS);
       const parseResult = schema.safeParse({
         url: urlParam,
         response: c.req.query('response'),
@@ -145,7 +154,7 @@ export function createApp(config: AppConfig) {
         config.REQUEST_TIMEOUT
       );
 
-      let favicon: { data: Buffer; format: string; source: string; url: string } | null = null;
+      let favicon: Awaited<ReturnType<typeof fetchBestFavicon>> = null;
       let htmlTimedOut = false;
       try {
         const found = await findFavicons(url, config, size, faviconAbortController.signal);
@@ -190,11 +199,15 @@ export function createApp(config: AppConfig) {
         headers: requestHeaders,
       });
 
-      // Process image if needed
-      const processed = await processImage(favicon.data, {
-        size,
-        format,
-      });
+      // Process image if needed (reuse metadata already parsed during validation)
+      const processed = await processImage(
+        favicon.data,
+        {
+          size,
+          format,
+        },
+        favicon.metadata
+      );
 
       // Return response based on response type
       if (response === 'json') {
@@ -228,7 +241,7 @@ export function createApp(config: AppConfig) {
       const headers = generateSuccessHeaders(config, processed.data);
       const contentType = getContentTypeFromFormat(processed.format);
 
-      return c.body(new Uint8Array(processed.data), 200, {
+      return c.body(toResponseBody(processed.data), 200, {
         ...headers,
         'Content-Type': contentType,
       });
@@ -319,7 +332,7 @@ async function handleFallback(
 
     const headers = generateFallbackHeaders(config, timedOut);
     const contentType = getContentTypeFromFormat(imageFormat);
-    return c.body(new Uint8Array(buffer), 200, {
+    return c.body(toResponseBody(buffer), 200, {
       ...headers,
       'Content-Type': contentType,
     });

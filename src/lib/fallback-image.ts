@@ -5,7 +5,7 @@
 
 import type { AppConfig } from './config';
 import { logger } from './logger';
-import { processImage, validateImage } from './image-processor';
+import { processImage, validateImageWithMetadata } from './image-processor';
 import { detectFormatFromBuffer, isSvg } from './format-detector';
 import { safeFetch, readResponseBufferWithLimit } from './ssrf';
 
@@ -92,14 +92,18 @@ export async function initializeFallbackImage(config: AppConfig): Promise<void> 
     }
 
     const buffer = await readResponseBufferWithLimit(response, config.MAX_IMAGE_SIZE);
-    if (buffer.length === 0 || !(await validateImage(buffer))) {
+    if (buffer.length === 0) {
+      throw new Error('Default image URL did not return a valid image');
+    }
+    const validation = await validateImageWithMetadata(buffer);
+    if (!validation.valid) {
       throw new Error('Default image URL did not return a valid image');
     }
 
     const format = isSvg(buffer) ? 'svg' : detectFormatFromBuffer(buffer);
 
-    // Extract dimensions using processImage
-    const processed = await processImage(buffer, {});
+    // Extract dimensions using processImage (reusing validation metadata when available)
+    const processed = await processImage(buffer, {}, validation.metadata);
 
     cachedFallback = {
       buffer,
@@ -170,14 +174,18 @@ export async function fetchCustomDefault(
   }
 
   const buffer = await readResponseBufferWithLimit(response, config.MAX_IMAGE_SIZE);
-  if (buffer.length === 0 || !(await validateImage(buffer))) {
+  if (buffer.length === 0) {
+    throw new Error('Custom default URL did not return a valid image');
+  }
+  const validation = await validateImageWithMetadata(buffer);
+  if (!validation.valid) {
     throw new Error('Custom default URL did not return a valid image');
   }
 
   const format = isSvg(buffer) ? 'svg' : detectFormatFromBuffer(buffer);
 
-  // Extract dimensions using processImage
-  const processed = await processImage(buffer, {});
+  // Extract dimensions using processImage (reusing validation metadata when available)
+  const processed = await processImage(buffer, {}, validation.metadata);
 
   return {
     buffer,

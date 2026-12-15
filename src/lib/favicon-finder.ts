@@ -6,7 +6,8 @@
 import * as cheerio from 'cheerio';
 import type { FaviconSource, WebManifest } from '../types';
 import type { AppConfig } from './config';
-import { parseDataUrl, validateImage } from './image-processor';
+import type { ImageMetadata } from './image-processor';
+import { parseDataUrl, validateImageWithMetadata } from './image-processor';
 import { isDataUrl } from './validators';
 import { withTimeout } from './abort-signal';
 import { safeFetch, readResponseBufferWithLimit } from './ssrf';
@@ -414,7 +415,13 @@ export async function fetchBestFavicon(
   favicons: FaviconSource[],
   config: AppConfig,
   signal?: AbortSignal
-): Promise<{ data: Buffer; format: string; source: string; url: string } | null> {
+): Promise<{
+  data: Buffer;
+  format: string;
+  source: string;
+  url: string;
+  metadata?: ImageMetadata;
+} | null> {
   for (const favicon of favicons) {
     if (signal?.aborted) {
       return null;
@@ -450,10 +457,16 @@ export async function fetchBestFavicon(
       // Validate buffer size and that it contains valid image data
       if (buffer.length > 0 && buffer.length <= config.MAX_IMAGE_SIZE) {
         // Check if buffer contains valid image data before returning
-        const isValid = await validateImage(buffer);
-        if (isValid) {
+        const { valid, metadata } = await validateImageWithMetadata(buffer);
+        if (valid) {
           const format = detectFormat(buffer, mimeType || favicon.format);
-          return { data: buffer, format, source: favicon.source, url: favicon.url };
+          return {
+            data: buffer,
+            format,
+            source: favicon.source,
+            url: favicon.url,
+            ...(metadata ? { metadata } : {}),
+          };
         }
       }
     } catch {
