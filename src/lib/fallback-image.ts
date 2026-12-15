@@ -87,6 +87,7 @@ export async function initializeFallbackImage(config: AppConfig): Promise<void> 
     );
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw new Error('Failed to fetch default image');
     }
 
@@ -164,6 +165,7 @@ export async function fetchCustomDefault(
   });
 
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     throw new Error('Failed to fetch custom default image');
   }
 

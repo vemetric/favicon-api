@@ -5,17 +5,24 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
+import { PassThrough } from 'node:stream';
+import zlib from 'node:zlib';
 import { createApp } from '../../src/index';
 import { initializeFallbackImage } from '../../src/lib/fallback-image';
 import { fetchBestFavicon } from '../../src/lib/favicon-finder';
 import {
+  clearDnsCache,
+  createCachedDnsLookup,
   isAllowedUrl,
   isPrivateIp,
   readResponseBufferWithLimit,
   resolveAndValidateUrl,
+  resolveHostRecords,
   ResponseTooLargeError,
   safeFetch,
   SsrfError,
+  wrapNodeResponseStream,
+  type AsyncDnsResolver,
   type DnsLookupFn,
 } from '../../src/lib/ssrf';
 import { queryParamsSchema } from '../../src/lib/validators';
@@ -28,6 +35,7 @@ const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  clearDnsCache();
 });
 
 describe('isPrivateIp', () => {
@@ -585,5 +593,234 @@ describe('End-to-end SSRF protection on routes and favicon fetching', () => {
 
     expect(result?.url).toBe('https://93.184.216.34/favicon.svg');
     expect(fetchedUrls).toEqual(['https://93.184.216.34/favicon.svg']);
+  });
+
+  test('fetchBestFavicon cancels non-OK response bodies before trying the next candidate', async () => {
+    const config = createTestConfig({ BLOCK_PRIVATE_IPS: true });
+    let cancelled = false;
+
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (url === 'https://93.184.216.34/missing.png') {
+        const stream = new ReadableStream<Uint8Array>({
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 404 }));
+      }
+      return Promise.resolve(
+        new Response(VALID_SVG, { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+      );
+    }) as typeof fetch;
+
+    const result = await fetchBestFavicon(
+      [
+        { url: 'https://93.184.216.34/missing.png', source: 'link-tag', score: 100 },
+        { url: 'https://93.184.216.34/favicon.svg', source: 'fallback', score: 10 },
+      ],
+      config
+    );
+
+    expect(result?.url).toBe('https://93.184.216.34/favicon.svg');
+    expect(cancelled).toBe(true);
+  });
+});
+
+describe('Async DNS resolution, deduplication, and caching', () => {
+  test('returns IPv4 records before IPv6 and clamps TTL', async () => {
+    const resolver: AsyncDnsResolver = {
+      resolve4: async () => [{ address: '93.184.216.34', ttl: 300 }],
+      resolve6: async () => [{ address: '2606:2800:220:1:248:1893:25c8:1946', ttl: 120 }],
+    };
+
+    const result = await resolveHostRecords('dual.example', resolver);
+    expect(result.addresses).toEqual([
+      { address: '93.184.216.34', family: 4 },
+      { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+    ]);
+    expect(result.ttlMs).toBe(30_000);
+  });
+
+  test('supports IPv6-only hosts when A record lookup fails with ENODATA', async () => {
+    const resolver: AsyncDnsResolver = {
+      resolve4: async () => {
+        throw Object.assign(new Error('no A records'), { code: 'ENODATA' });
+      },
+      resolve6: async () => [{ address: '2606:2800:220:1:248:1893:25c8:1946', ttl: 15 }],
+    };
+
+    const result = await resolveHostRecords('ipv6-only.example', resolver);
+    expect(result.addresses).toEqual([
+      { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+    ]);
+    expect(result.ttlMs).toBe(15_000);
+  });
+
+  test('does not stall on blackholed AAAA lookups once IPv4 resolves', async () => {
+    const resolver: AsyncDnsResolver = {
+      resolve4: async () => [{ address: '93.184.216.34', ttl: 60 }],
+      resolve6: () => new Promise(() => {}), // never settles
+    };
+
+    const start = Date.now();
+    const result = await resolveHostRecords('slow-aaaa.example', resolver, 30);
+    const elapsed = Date.now() - start;
+
+    expect(result.addresses).toEqual([{ address: '93.184.216.34', family: 4 }]);
+    expect(elapsed).toBeLessThan(250);
+  });
+
+  test('deduplicates concurrent in-flight lookups and caches positive results', async () => {
+    let resolve4Calls = 0;
+    let resolve6Calls = 0;
+    const resolver: AsyncDnsResolver = {
+      resolve4: async () => {
+        resolve4Calls += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        return [{ address: '93.184.216.34', ttl: 60 }];
+      },
+      resolve6: async () => {
+        resolve6Calls += 1;
+        throw Object.assign(new Error('no AAAA'), { code: 'ENODATA' });
+      },
+    };
+
+    const cachedLookup = createCachedDnsLookup(resolver, 50, new Map(), new Map());
+
+    // 5 concurrent lookups share one underlying resolution
+    const concurrent = await Promise.all(
+      Array.from({ length: 5 }, () => cachedLookup('shared.example'))
+    );
+    expect(resolve4Calls).toBe(1);
+    expect(resolve6Calls).toBe(1);
+    for (const addrs of concurrent) {
+      expect(addrs).toEqual([{ address: '93.184.216.34', family: 4 }]);
+    }
+
+    // Subsequent lookup hits cache
+    const cached = await cachedLookup('shared.example');
+    expect(cached).toEqual([{ address: '93.184.216.34', family: 4 }]);
+    expect(resolve4Calls).toBe(1);
+    expect(resolve6Calls).toBe(1);
+  });
+
+  test('negatively caches NXDOMAIN but retries transient ETIMEOUT failures', async () => {
+    let nxCalls = 0;
+    let timeoutCalls = 0;
+    const resolver: AsyncDnsResolver = {
+      resolve4: async (hostname) => {
+        if (hostname === 'missing.example') {
+          nxCalls += 1;
+          throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });
+        }
+        timeoutCalls += 1;
+        throw Object.assign(new Error('timed out'), { code: 'ETIMEOUT' });
+      },
+      resolve6: async (hostname) => {
+        if (hostname === 'missing.example') {
+          throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });
+        }
+        throw Object.assign(new Error('timed out'), { code: 'ETIMEOUT' });
+      },
+    };
+
+    const cachedLookup = createCachedDnsLookup(resolver, 50, new Map(), new Map());
+
+    await expect(cachedLookup('missing.example')).rejects.toThrow('Failed to resolve hostname');
+    await expect(cachedLookup('missing.example')).rejects.toThrow('Failed to resolve hostname');
+    expect(nxCalls).toBe(1);
+
+    await expect(cachedLookup('flaky.example')).rejects.toThrow('Failed to resolve hostname');
+    await expect(cachedLookup('flaky.example')).rejects.toThrow('Failed to resolve hostname');
+    expect(timeoutCalls).toBe(2);
+  });
+});
+
+describe('wrapNodeResponseStream error & abort safety', () => {
+  test('propagates upstream reset on compressed responses without uncaught exceptions', async () => {
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error) => uncaught.push(err);
+    process.on('uncaughtException', onUncaught);
+
+    try {
+      const res = new PassThrough();
+      const headers = new Headers({ 'content-encoding': 'gzip', 'content-length': '999' });
+      const webStream = wrapNodeResponseStream(res, 'gzip', headers);
+      const response = new Response(webStream, { status: 200, headers });
+
+      expect(headers.has('content-encoding')).toBe(false);
+      expect(headers.has('content-length')).toBe(false);
+
+      res.write(Buffer.from([0x1f, 0x8b, 0x08]));
+      res.destroy(new Error('ECONNRESET'));
+
+      await expect(response.arrayBuffer()).rejects.toThrow('ECONNRESET');
+      await new Promise((r) => setTimeout(r, 30));
+      expect(uncaught).toHaveLength(0);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
+
+  test('does not crash on corrupt gzip or reset when response body is never consumed', async () => {
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error) => uncaught.push(err);
+    process.on('uncaughtException', onUncaught);
+
+    try {
+      const res1 = new PassThrough();
+      const webStream1 = wrapNodeResponseStream(res1, 'gzip', new Headers());
+      const response1 = new Response(webStream1, { status: 404 });
+      res1.end('<html>not valid gzip</html>');
+      await new Promise((r) => setTimeout(r, 30));
+      await response1.body?.cancel().catch(() => {});
+
+      const res2 = new PassThrough();
+      wrapNodeResponseStream(res2, 'gzip', new Headers());
+      res2.write(Buffer.from([0x1f, 0x8b, 0x08]));
+      res2.destroy(new Error('socket hang up'));
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(res1.destroyed).toBe(true);
+      expect(res2.destroyed).toBe(true);
+      expect(uncaught).toHaveLength(0);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
+
+  test('destroys underlying stream on AbortSignal and early cancellation while reading valid gzip', async () => {
+    // Valid gzip round-trip
+    const validRes = new PassThrough();
+    const validStream = wrapNodeResponseStream(validRes, 'gzip', new Headers());
+    validRes.end(zlib.gzipSync(Buffer.from('favicon-ok')));
+    expect(await new Response(validStream).text()).toBe('favicon-ok');
+
+    // Early cancel destroys upstream
+    const cancelRes = new PassThrough();
+    const cancelStream = wrapNodeResponseStream(cancelRes, 'gzip', new Headers());
+    cancelRes.write(zlib.gzipSync(Buffer.alloc(1024, 65)));
+    const reader = cancelStream.getReader();
+    await reader.read();
+    await reader.cancel();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(cancelRes.destroyed).toBe(true);
+
+    // AbortSignal preserves TimeoutError reason and destroys upstream
+    const abortController = new AbortController();
+    const slowRes = new PassThrough();
+    let extraAbortCalled = false;
+    const slowStream = wrapNodeResponseStream(slowRes, 'gzip', new Headers(), abortController.signal, () => {
+      extraAbortCalled = true;
+    });
+    slowRes.write(Buffer.from([0x1f, 0x8b, 0x08]));
+    setTimeout(() => abortController.abort(new DOMException('timed out', 'TimeoutError')), 20);
+
+    await expect(new Response(slowStream).arrayBuffer()).rejects.toMatchObject({
+      name: 'TimeoutError',
+    });
+    expect(slowRes.destroyed).toBe(true);
+    expect(extraAbortCalled).toBe(true);
   });
 });

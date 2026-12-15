@@ -4,17 +4,27 @@
  * DNS-pinned sockets to validate URLs, IP literals, DNS resolutions, redirects, and response sizes.
  */
 
-import { lookup } from 'node:dns/promises';
+import { Resolver } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
-import { Readable } from 'node:stream';
+import { Readable, type Transform } from 'node:stream';
 import zlib from 'node:zlib';
 import type { AppConfig } from './config';
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const NULL_BODY_STATUS_CODES = new Set([101, 204, 205, 304]);
+
+// Non-blocking c-ares DNS resolver settings (avoids blocking getaddrinfo() threadpool saturation)
+const DNS_QUERY_TIMEOUT_MS = 2_000;
+const DNS_IPV6_GRACE_MS = 500;
+const DNS_CACHE_MAX_ENTRIES = 5_000;
+const DNS_CACHE_MIN_TTL_MS = 5_000;
+const DNS_CACHE_MAX_TTL_MS = 30_000;
+const DNS_NEGATIVE_CACHE_TTL_MS = 5_000;
+
+const TRANSIENT_DNS_ERROR_CODES = new Set(['ETIMEOUT', 'TIMEOUT', 'ECANCELLED', 'CANCELLED']);
 
 // Capture the native fetch reference at module load so unit tests that stub
 // `globalThis.fetch` continue to work while production uses DNS-pinned sockets.
@@ -226,6 +236,199 @@ async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal | null
   });
 }
 
+export interface DnsRecordWithTtl {
+  address: string;
+  ttl: number;
+}
+
+export interface AsyncDnsResolver {
+  resolve4(hostname: string, options: { ttl: true }): Promise<DnsRecordWithTtl[]>;
+  resolve6(hostname: string, options: { ttl: true }): Promise<DnsRecordWithTtl[]>;
+}
+
+interface DnsCacheEntry {
+  addresses?: DnsLookupAddress[];
+  error?: string;
+  expiresAt: number;
+}
+
+const defaultDnsResolver = new Resolver({ timeout: DNS_QUERY_TIMEOUT_MS, tries: 1 });
+const dnsCache = new Map<string, DnsCacheEntry>();
+const inFlightDnsLookups = new Map<string, Promise<DnsLookupAddress[]>>();
+
+/**
+ * Clear the in-memory DNS cache (useful for tests).
+ */
+export function clearDnsCache(): void {
+  dnsCache.clear();
+  inFlightDnsLookups.clear();
+}
+
+function getDnsErrorCode(error: unknown): string | undefined {
+  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+    return error.code;
+  }
+  return undefined;
+}
+
+function setBoundedCacheEntry(
+  cache: Map<string, DnsCacheEntry>,
+  hostname: string,
+  entry: DnsCacheEntry
+): void {
+  if (cache.size >= DNS_CACHE_MAX_ENTRIES && !cache.has(hostname)) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(hostname, entry);
+}
+
+/**
+ * Resolve A and AAAA records via non-blocking c-ares DNS (avoiding `dns.lookup`
+ * blocking `getaddrinfo()` threadpool starvation). Returns IPv4 records before IPv6.
+ */
+export async function resolveHostRecords(
+  hostname: string,
+  resolver: AsyncDnsResolver = defaultDnsResolver,
+  ipv6GraceMs: number = DNS_IPV6_GRACE_MS
+): Promise<{ addresses: DnsLookupAddress[]; ttlMs: number }> {
+  const v4Promise = resolver
+    .resolve4(hostname, { ttl: true })
+    .then((records) => ({ ok: true as const, records }))
+    .catch((error: unknown) => ({ ok: false as const, error }));
+
+  const v6Promise = resolver
+    .resolve6(hostname, { ttl: true })
+    .then((records) => ({ ok: true as const, records }))
+    .catch((error: unknown) => ({ ok: false as const, error }));
+
+  // If IPv4 resolves first with records, wait at most `ipv6GraceMs` for IPv6 so
+  // broken nameservers that silently drop AAAA queries do not burn the request budget.
+  const v4Result = await v4Promise;
+  let v6Result: { ok: true; records: DnsRecordWithTtl[] } | { ok: false; error: unknown };
+  if (v4Result.ok && v4Result.records.length > 0 && ipv6GraceMs >= 0) {
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    v6Result = await Promise.race([
+      v6Promise,
+      new Promise<{ ok: false; error: unknown }>((resolve) => {
+        graceTimer = setTimeout(
+          () =>
+            resolve({
+              ok: false,
+              error: Object.assign(new Error('AAAA grace timeout'), { code: 'ETIMEOUT' }),
+            }),
+          ipv6GraceMs
+        );
+      }),
+    ]).finally(() => {
+      if (graceTimer !== undefined) {
+        clearTimeout(graceTimer);
+      }
+    });
+  } else {
+    v6Result = await v6Promise;
+  }
+
+  const addresses: DnsLookupAddress[] = [];
+  let minTtlSeconds = Infinity;
+
+  if (v4Result.ok) {
+    for (const record of v4Result.records) {
+      addresses.push({ address: record.address, family: 4 });
+      if (Number.isFinite(record.ttl) && record.ttl > 0) {
+        minTtlSeconds = Math.min(minTtlSeconds, record.ttl);
+      }
+    }
+  }
+
+  if (v6Result.ok) {
+    for (const record of v6Result.records) {
+      addresses.push({ address: record.address, family: 6 });
+      if (Number.isFinite(record.ttl) && record.ttl > 0) {
+        minTtlSeconds = Math.min(minTtlSeconds, record.ttl);
+      }
+    }
+  }
+
+  if (addresses.length === 0) {
+    const v4Code = v4Result.ok ? undefined : getDnsErrorCode(v4Result.error);
+    const v6Code = v6Result.ok ? undefined : getDnsErrorCode(v6Result.error);
+    const isTransient =
+      (v4Code !== undefined && TRANSIENT_DNS_ERROR_CODES.has(v4Code)) ||
+      (v6Code !== undefined && TRANSIENT_DNS_ERROR_CODES.has(v6Code));
+
+    const error = new Error(`Failed to resolve hostname: ${hostname}`) as NodeJS.ErrnoException;
+    error.code = isTransient ? 'ETIMEOUT' : (v4Code ?? v6Code ?? 'ENOTFOUND');
+    throw error;
+  }
+
+  const rawTtlMs = Number.isFinite(minTtlSeconds) ? minTtlSeconds * 1000 : DNS_CACHE_MAX_TTL_MS;
+  const ttlMs = Math.min(Math.max(rawTtlMs, DNS_CACHE_MIN_TTL_MS), DNS_CACHE_MAX_TTL_MS);
+
+  return { addresses, ttlMs };
+}
+
+/**
+ * Create a cached, in-flight-deduplicated async DNS lookup function backed by `resolveHostRecords`.
+ */
+export function createCachedDnsLookup(
+  resolver: AsyncDnsResolver = defaultDnsResolver,
+  ipv6GraceMs: number = DNS_IPV6_GRACE_MS,
+  cache: Map<string, DnsCacheEntry> = dnsCache,
+  inFlight: Map<string, Promise<DnsLookupAddress[]>> = inFlightDnsLookups
+): (hostname: string) => Promise<DnsLookupAddress[]> {
+  return (hostname: string): Promise<DnsLookupAddress[]> => {
+    const now = Date.now();
+    const cached = cache.get(hostname);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        if (cached.addresses) {
+          return Promise.resolve(cached.addresses);
+        }
+        if (cached.error) {
+          return Promise.reject(new Error(cached.error));
+        }
+      } else {
+        cache.delete(hostname);
+      }
+    }
+
+    const existing = inFlight.get(hostname);
+    if (existing) {
+      return existing;
+    }
+
+    const pending = resolveHostRecords(hostname, resolver, ipv6GraceMs)
+      .then(({ addresses, ttlMs }) => {
+        setBoundedCacheEntry(cache, hostname, { addresses, expiresAt: Date.now() + ttlMs });
+        return addresses;
+      })
+      .catch((error: unknown) => {
+        const code = getDnsErrorCode(error);
+        if (code && !TRANSIENT_DNS_ERROR_CODES.has(code)) {
+          setBoundedCacheEntry(cache, hostname, {
+            error: `Failed to resolve hostname: ${hostname}`,
+            expiresAt: Date.now() + DNS_NEGATIVE_CACHE_TTL_MS,
+          });
+        }
+        throw error;
+      })
+      .finally(() => {
+        inFlight.delete(hostname);
+      });
+
+    // Prevent unhandledRejection if all callers abort before the shared lookup settles
+    pending.catch(() => {});
+
+    inFlight.set(hostname, pending);
+    return pending;
+  };
+}
+
+const cachedAsyncDnsLookup = createCachedDnsLookup();
+
 /**
  * Validate a URL's protocol, hostname, and (when blockPrivateIps is enabled)
  * verify that all DNS-resolved IP addresses are globally routable.
@@ -271,10 +474,16 @@ export async function resolveAndValidateUrl(
     };
   }
 
-  const lookupFn: DnsLookupFn = options.dnsLookup ?? lookup;
+  if (options.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
+
   let addresses: DnsLookupAddress[];
   try {
-    addresses = await raceWithAbort(lookupFn(hostname, { all: true }), options.signal);
+    const lookupPromise = options.dnsLookup
+      ? options.dnsLookup(hostname, { all: true })
+      : cachedAsyncDnsLookup(hostname);
+    addresses = await raceWithAbort(lookupPromise, options.signal);
   } catch (error) {
     if (options.signal?.aborted) {
       throw error;
@@ -347,6 +556,92 @@ function createPinnedLookup(addresses: DnsLookupAddress[]): http.RequestOptions[
 }
 
 /**
+ * Wrap a Node `Readable` HTTP response stream with optional decompression and safe
+ * error/abort propagation so upstream socket resets or corrupt compressed bodies
+ * never trigger unhandled `'error'` events or leak underlying sockets.
+ */
+export function wrapNodeResponseStream(
+  res: Readable,
+  encoding: string,
+  responseHeaders: Headers,
+  signal?: AbortSignal,
+  onAbortExtra?: () => void
+): ReadableStream<Uint8Array> {
+  let bodyStream: Readable = res;
+  let decompressor: Transform | null = null;
+
+  if (encoding === 'gzip' || encoding === 'x-gzip') {
+    decompressor = zlib.createGunzip();
+  } else if (encoding === 'br') {
+    decompressor = zlib.createBrotliDecompress();
+  } else if (encoding === 'deflate') {
+    decompressor = zlib.createInflate();
+  }
+
+  if (decompressor) {
+    responseHeaders.delete('content-encoding');
+    responseHeaders.delete('content-length');
+
+    const activeDecompressor = decompressor;
+    // Forward upstream errors to the decompressor and prevent unhandled `'error'` crashes on `res`
+    res.on('error', (err) => {
+      if (!activeDecompressor.destroyed) {
+        activeDecompressor.destroy(err);
+      }
+    });
+    res.on('aborted', () => {
+      if (!activeDecompressor.destroyed) {
+        activeDecompressor.destroy(new Error('Response aborted'));
+      }
+    });
+    // Ensure early decompressor close/error/cancellation destroys the underlying HTTP response socket
+    activeDecompressor.on('close', () => {
+      if (!res.destroyed) {
+        res.destroy();
+      }
+    });
+
+    res.pipe(activeDecompressor);
+    bodyStream = activeDecompressor;
+  } else {
+    res.on('aborted', () => {
+      if (!res.destroyed) {
+        res.destroy(new Error('Response aborted'));
+      }
+    });
+  }
+
+  // Guard against unhandled `'error'` events when a Response body is never consumed
+  bodyStream.on('error', () => {});
+
+  if (signal) {
+    const onAbort = () => {
+      const rawReason = signal.reason;
+      const reason =
+        rawReason instanceof Error
+          ? rawReason
+          : new DOMException('The operation was aborted.', 'AbortError');
+      if (!bodyStream.destroyed) {
+        bodyStream.destroy(reason);
+      }
+      if (!res.destroyed) {
+        res.destroy(reason);
+      }
+      onAbortExtra?.();
+    };
+
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+      bodyStream.once('close', () => signal.removeEventListener('abort', onAbort));
+    }
+  }
+
+  return Readable.toWeb(bodyStream) as unknown as ReadableStream<Uint8Array>;
+}
+
+/**
  * Perform a single HTTP(S) request using `node:http` / `node:https` pinned to
  * the pre-validated IP addresses, returning a standard Web `Response`.
  */
@@ -361,6 +656,20 @@ export function pinnedNodeFetch(
       reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
       return;
     }
+
+    let settled = false;
+    const settleResolve = (value: Response) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+    const settleReject = (error: unknown) => {
+      if (!settled) {
+        settled = true;
+        reject(error);
+      }
+    };
 
     const headersObj: Record<string, string> = {};
     if (init.headers) {
@@ -379,6 +688,9 @@ export function pinnedNodeFetch(
         method: init.method ?? 'GET',
         headers: headersObj,
         signal,
+        // Disable keep-alive socket pooling across thousands of arbitrary third-party hosts
+        // so sockets close immediately on finish/cancel and `lookup` always enforces pinned IPs.
+        agent: false,
         lookup: addresses.length > 0 ? createPinnedLookup(addresses) : undefined,
       },
       (res) => {
@@ -396,8 +708,9 @@ export function pinnedNodeFetch(
         }
 
         if (NULL_BODY_STATUS_CODES.has(status) || REDIRECT_STATUS_CODES.has(status)) {
-          res.resume();
-          resolve(
+          res.on('error', () => {});
+          res.destroy();
+          settleResolve(
             new Response(null, {
               status,
               statusText: res.statusMessage ?? '',
@@ -408,32 +721,13 @@ export function pinnedNodeFetch(
         }
 
         const encoding = (res.headers['content-encoding'] ?? '').toLowerCase().trim();
-        let bodyStream: Readable = res;
-        if (encoding === 'gzip' || encoding === 'x-gzip') {
-          bodyStream = res.pipe(zlib.createGunzip());
-          responseHeaders.delete('content-encoding');
-          responseHeaders.delete('content-length');
-        } else if (encoding === 'br') {
-          bodyStream = res.pipe(zlib.createBrotliDecompress());
-          responseHeaders.delete('content-encoding');
-          responseHeaders.delete('content-length');
-        } else if (encoding === 'deflate') {
-          bodyStream = res.pipe(zlib.createInflate());
-          responseHeaders.delete('content-encoding');
-          responseHeaders.delete('content-length');
-        }
+        const webStream = wrapNodeResponseStream(res, encoding, responseHeaders, signal, () => {
+          if (!req.destroyed) {
+            req.destroy();
+          }
+        });
 
-        if (signal) {
-          const onAbort = () => {
-            bodyStream.destroy();
-            res.destroy();
-          };
-          signal.addEventListener('abort', onAbort, { once: true });
-          bodyStream.once('close', () => signal.removeEventListener('abort', onAbort));
-        }
-
-        const webStream = Readable.toWeb(bodyStream) as unknown as ReadableStream<Uint8Array>;
-        resolve(
+        settleResolve(
           new Response(webStream, {
             status,
             statusText: res.statusMessage ?? '',
@@ -445,10 +739,10 @@ export function pinnedNodeFetch(
 
     req.on('error', (error) => {
       if (signal?.aborted) {
-        reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+        settleReject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
         return;
       }
-      reject(error);
+      settleReject(error);
     });
 
     req.end();
@@ -561,6 +855,9 @@ export async function readResponseBufferWithLimit(
         chunks.push(value);
       }
     }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
   } finally {
     reader.releaseLock();
   }
