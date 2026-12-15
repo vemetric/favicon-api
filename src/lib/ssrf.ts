@@ -1,24 +1,21 @@
 /**
  * SSRF protection utilities
- * Uses Bun's built-in `node:net` BlockList/isIP, `node:dns/promises`, and `node:http`/`node:https`
- * DNS-pinned sockets to validate URLs, IP literals, DNS resolutions, redirects, and response sizes.
+ * Uses Bun's built-in `node:net` BlockList/isIP, non-blocking `node:dns/promises` Resolver,
+ * and native `fetch()` with manual redirect validation and response size limits.
  */
 
-import { lookup } from 'node:dns/promises';
-import http from 'node:http';
-import https from 'node:https';
+import { Resolver } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
-import { Readable } from 'node:stream';
-import zlib from 'node:zlib';
 import type { AppConfig } from './config';
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
-const NULL_BODY_STATUS_CODES = new Set([101, 204, 205, 304]);
+const EMPTY_DNS_ERROR_CODES = new Set(['ENODATA', 'ENOTFOUND']);
 
-// Capture the native fetch reference at module load so unit tests that stub
-// `globalThis.fetch` continue to work while production uses DNS-pinned sockets.
-const NATIVE_FETCH = globalThis.fetch;
+// Non-blocking c-ares DNS resolver settings (avoids blocking getaddrinfo() threadpool saturation)
+const DNS_QUERY_TIMEOUT_MS = 2_000;
+const DNS_CACHE_MAX_TTL_MS = 30_000;
+const DNS_CACHE_MAX_ENTRIES = 5_000;
 
 /**
  * Non-globally-routable IPv4 and IPv6 subnets (IANA Special-Purpose Registries).
@@ -61,17 +58,7 @@ const PRIVATE_IP_BLOCKLIST = (() => {
   return blockList;
 })();
 
-export interface DnsLookupAddress {
-  address: string;
-  family: number;
-}
-
-export type DnsLookupFn = (hostname: string, options: { all: true }) => Promise<DnsLookupAddress[]>;
-
-export interface ValidatedTarget {
-  url: URL;
-  addresses: DnsLookupAddress[];
-}
+export type DnsLookupFn = (hostname: string) => Promise<string[]>;
 
 export interface SafeFetchOptions extends Omit<RequestInit, 'redirect'> {
   dnsLookup?: DnsLookupFn;
@@ -226,10 +213,120 @@ async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal | null
   });
 }
 
+export interface AsyncDnsResolver {
+  resolve4(
+    hostname: string,
+    options: { ttl: true }
+  ): Promise<Array<{ address: string; ttl: number }>>;
+  resolve6(
+    hostname: string,
+    options: { ttl: true }
+  ): Promise<Array<{ address: string; ttl: number }>>;
+}
+
+const dnsResolver = new Resolver({ timeout: DNS_QUERY_TIMEOUT_MS, tries: 1 });
+const dnsCache = new Map<string, { addresses: string[]; expiresAt: number }>();
+const inFlightDns = new Map<string, Promise<string[]>>();
+
+/**
+ * Clear the in-memory DNS cache (useful for tests).
+ */
+export function clearDnsCache(): void {
+  dnsCache.clear();
+  inFlightDns.clear();
+}
+
+function getDnsErrorCode(error: unknown): string | undefined {
+  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+    return error.code;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve A and AAAA records via non-blocking c-ares DNS with in-flight deduplication
+ * and bounded caching capped to the records' actual DNS TTL.
+ * Fails closed if either address family errors with anything other than ENODATA / ENOTFOUND.
+ */
+export async function resolveHostname(
+  hostname: string,
+  resolver: AsyncDnsResolver = dnsResolver
+): Promise<string[]> {
+  const cached = dnsCache.get(hostname);
+  if (cached) {
+    if (cached.expiresAt > Date.now()) {
+      return cached.addresses;
+    }
+    dnsCache.delete(hostname);
+  }
+
+  const existing = inFlightDns.get(hostname);
+  if (existing) {
+    return existing;
+  }
+
+  const pending = Promise.allSettled([
+    resolver.resolve4(hostname, { ttl: true }),
+    resolver.resolve6(hostname, { ttl: true }),
+  ])
+    .then((results) => {
+      const addresses: string[] = [];
+      let minTtlSeconds = Infinity;
+
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          const code = getDnsErrorCode(result.reason);
+          if (!code || !EMPTY_DNS_ERROR_CODES.has(code)) {
+            throw new Error(`Failed to resolve hostname: ${hostname}`);
+          }
+          continue;
+        }
+
+        for (const record of result.value) {
+          addresses.push(record.address);
+          if (typeof record.ttl === 'number' && Number.isFinite(record.ttl)) {
+            minTtlSeconds = Math.min(minTtlSeconds, record.ttl);
+          } else {
+            minTtlSeconds = 0;
+          }
+        }
+      }
+
+      if (addresses.length === 0) {
+        throw new Error(`Failed to resolve hostname: ${hostname}`);
+      }
+
+      const ttlMs =
+        Number.isFinite(minTtlSeconds) && minTtlSeconds > 0
+          ? Math.min(minTtlSeconds * 1000, DNS_CACHE_MAX_TTL_MS)
+          : 0;
+
+      if (ttlMs > 0) {
+        if (dnsCache.size >= DNS_CACHE_MAX_ENTRIES && !dnsCache.has(hostname)) {
+          const oldestKey = dnsCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            dnsCache.delete(oldestKey);
+          }
+        }
+        dnsCache.set(hostname, { addresses, expiresAt: Date.now() + ttlMs });
+      }
+
+      return addresses;
+    })
+    .finally(() => {
+      inFlightDns.delete(hostname);
+    });
+
+  // Prevent unhandledRejection if all callers abort before the shared lookup settles
+  pending.catch(() => {});
+
+  inFlightDns.set(hostname, pending);
+  return pending;
+}
+
 /**
  * Validate a URL's protocol, hostname, and (when blockPrivateIps is enabled)
  * verify that all DNS-resolved IP addresses are globally routable.
- * Returns both the parsed URL and the validated IP address list for socket pinning.
  */
 export async function resolveAndValidateUrl(
   url: string,
@@ -238,7 +335,7 @@ export async function resolveAndValidateUrl(
     dnsLookup?: DnsLookupFn;
     signal?: AbortSignal | null;
   }
-): Promise<ValidatedTarget> {
+): Promise<URL> {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -255,7 +352,7 @@ export async function resolveAndValidateUrl(
   }
 
   if (!options.blockPrivateIps) {
-    return { url: parsed, addresses: [] };
+    return parsed;
   }
 
   if (isPrivateIp(parsed.hostname)) {
@@ -263,18 +360,20 @@ export async function resolveAndValidateUrl(
   }
 
   const hostname = normalizeHost(parsed.hostname);
-  const literal = parseIpLiteral(hostname);
-  if (literal) {
-    return {
-      url: parsed,
-      addresses: [{ address: literal.ip, family: literal.type === 'ipv4' ? 4 : 6 }],
-    };
+  if (parseIpLiteral(hostname)) {
+    return parsed;
   }
 
-  const lookupFn: DnsLookupFn = options.dnsLookup ?? lookup;
-  let addresses: DnsLookupAddress[];
+  if (options.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
+
+  let addresses: string[];
   try {
-    addresses = await raceWithAbort(lookupFn(hostname, { all: true }), options.signal);
+    const lookupPromise = options.dnsLookup
+      ? options.dnsLookup(hostname)
+      : resolveHostname(hostname);
+    addresses = await raceWithAbort(lookupPromise, options.signal);
   } catch (error) {
     if (options.signal?.aborted) {
       throw error;
@@ -287,179 +386,19 @@ export async function resolveAndValidateUrl(
     throw new Error(`No DNS records found for hostname: ${hostname}`);
   }
 
-  for (const entry of addresses) {
-    if (isPrivateIp(entry.address)) {
+  for (const address of addresses) {
+    if (isPrivateIp(address)) {
       throw new SsrfError('Hostname resolved to a private or reserved IP address');
     }
   }
 
-  return { url: parsed, addresses };
-}
-
-/**
- * Build a pinned `lookup` callback for `node:http` / `node:https` that only returns
- * the pre-validated IP address(es), preventing DNS rebinding (TOCTOU) between
- * validation and socket connection while preserving `Host` and TLS SNI verification.
- */
-function createPinnedLookup(addresses: DnsLookupAddress[]): http.RequestOptions['lookup'] {
-  return ((
-    _hostname: string,
-    optionsOrCb: unknown,
-    maybeCb?: (err: NodeJS.ErrnoException | null, address: unknown, family?: number) => void
-  ) => {
-    const first = addresses[0];
-    if (!first) {
-      const err = new Error('No validated IP addresses available') as NodeJS.ErrnoException;
-      if (typeof optionsOrCb === 'function') {
-        (optionsOrCb as (e: NodeJS.ErrnoException) => void)(err);
-      } else if (maybeCb) {
-        maybeCb(err, undefined);
-      }
-      return;
-    }
-
-    if (typeof optionsOrCb === 'function') {
-      (optionsOrCb as (e: null, addr: string, fam: number) => void)(
-        null,
-        first.address,
-        first.family
-      );
-      return;
-    }
-
-    const opts = optionsOrCb as { all?: boolean; family?: number } | undefined;
-    if (opts?.all) {
-      const filtered =
-        opts.family === 4 || opts.family === 6
-          ? addresses.filter((entry) => entry.family === opts.family)
-          : addresses;
-      const result = filtered.length > 0 ? filtered : addresses;
-      maybeCb?.(null, result);
-      return;
-    }
-
-    const matched =
-      opts?.family === 4 || opts?.family === 6
-        ? (addresses.find((entry) => entry.family === opts.family) ?? first)
-        : first;
-    maybeCb?.(null, matched.address, matched.family);
-  }) as http.RequestOptions['lookup'];
-}
-
-/**
- * Perform a single HTTP(S) request using `node:http` / `node:https` pinned to
- * the pre-validated IP addresses, returning a standard Web `Response`.
- */
-export function pinnedNodeFetch(
-  targetUrl: URL,
-  addresses: DnsLookupAddress[],
-  init: Omit<RequestInit, 'redirect'> = {}
-): Promise<Response> {
-  return new Promise<Response>((resolve, reject) => {
-    const signal = init.signal ?? undefined;
-    if (signal?.aborted) {
-      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
-      return;
-    }
-
-    const headersObj: Record<string, string> = {};
-    if (init.headers) {
-      new Headers(init.headers).forEach((value, key) => {
-        headersObj[key] = value;
-      });
-    }
-    if (!('accept-encoding' in headersObj)) {
-      headersObj['accept-encoding'] = 'gzip, deflate, br';
-    }
-
-    const transport = targetUrl.protocol === 'https:' ? https : http;
-    const req = transport.request(
-      targetUrl,
-      {
-        method: init.method ?? 'GET',
-        headers: headersObj,
-        signal,
-        lookup: addresses.length > 0 ? createPinnedLookup(addresses) : undefined,
-      },
-      (res) => {
-        const status = res.statusCode ?? 500;
-        const responseHeaders = new Headers();
-        for (const [key, value] of Object.entries(res.headers)) {
-          if (value === undefined) continue;
-          if (Array.isArray(value)) {
-            for (const item of value) {
-              responseHeaders.append(key, item);
-            }
-          } else {
-            responseHeaders.append(key, value);
-          }
-        }
-
-        if (NULL_BODY_STATUS_CODES.has(status) || REDIRECT_STATUS_CODES.has(status)) {
-          res.resume();
-          resolve(
-            new Response(null, {
-              status,
-              statusText: res.statusMessage ?? '',
-              headers: responseHeaders,
-            })
-          );
-          return;
-        }
-
-        const encoding = (res.headers['content-encoding'] ?? '').toLowerCase().trim();
-        let bodyStream: Readable = res;
-        if (encoding === 'gzip' || encoding === 'x-gzip') {
-          bodyStream = res.pipe(zlib.createGunzip());
-          responseHeaders.delete('content-encoding');
-          responseHeaders.delete('content-length');
-        } else if (encoding === 'br') {
-          bodyStream = res.pipe(zlib.createBrotliDecompress());
-          responseHeaders.delete('content-encoding');
-          responseHeaders.delete('content-length');
-        } else if (encoding === 'deflate') {
-          bodyStream = res.pipe(zlib.createInflate());
-          responseHeaders.delete('content-encoding');
-          responseHeaders.delete('content-length');
-        }
-
-        if (signal) {
-          const onAbort = () => {
-            bodyStream.destroy();
-            res.destroy();
-          };
-          signal.addEventListener('abort', onAbort, { once: true });
-          bodyStream.once('close', () => signal.removeEventListener('abort', onAbort));
-        }
-
-        const webStream = Readable.toWeb(bodyStream) as unknown as ReadableStream<Uint8Array>;
-        resolve(
-          new Response(webStream, {
-            status,
-            statusText: res.statusMessage ?? '',
-            headers: responseHeaders,
-          })
-        );
-      }
-    );
-
-    req.on('error', (error) => {
-      if (signal?.aborted) {
-        reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
-        return;
-      }
-      reject(error);
-    });
-
-    req.end();
-  });
+  return parsed;
 }
 
 /**
  * Perform an outbound HTTP(S) fetch with SSRF protection:
  * - Enforces HTTP/HTTPS protocol on initial URL and every redirect hop
- * - Enforces private IP and DNS resolution checks when BLOCK_PRIVATE_IPS is enabled
- * - Pins the socket to validated IPs to prevent DNS rebinding (TOCTOU)
+ * - Enforces private IP and non-blocking DNS resolution checks when BLOCK_PRIVATE_IPS is enabled
  * - Follows redirects manually up to MAX_REDIRECTS, re-validating every hop
  */
 export async function safeFetch(
@@ -476,19 +415,16 @@ export async function safeFetch(
       throw fetchInit.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
     }
 
-    const { url: validatedUrl, addresses } = await resolveAndValidateUrl(currentUrl, {
+    await resolveAndValidateUrl(currentUrl, {
       blockPrivateIps: config.BLOCK_PRIVATE_IPS,
       dnsLookup,
       signal: fetchInit.signal,
     });
 
-    const usePinnedSocket = config.BLOCK_PRIVATE_IPS && globalThis.fetch === NATIVE_FETCH;
-    const response = usePinnedSocket
-      ? await pinnedNodeFetch(validatedUrl, addresses, fetchInit)
-      : await fetch(currentUrl, {
-          ...fetchInit,
-          redirect: 'manual',
-        });
+    const response = await fetch(currentUrl, {
+      ...fetchInit,
+      redirect: 'manual',
+    });
 
     if (REDIRECT_STATUS_CODES.has(response.status)) {
       const location = response.headers.get('location');
@@ -561,6 +497,9 @@ export async function readResponseBufferWithLimit(
         chunks.push(value);
       }
     }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
   } finally {
     reader.releaseLock();
   }

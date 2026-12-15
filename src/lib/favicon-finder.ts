@@ -244,6 +244,7 @@ async function requestHtml(
   });
 
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     throw new Error(`HTTP ${response.status}`);
   }
 
@@ -311,20 +312,23 @@ async function extractFromManifest(
       signal: withTimeout(timeout, signal),
     });
 
-    if (response.ok) {
-      const buffer = await readResponseBufferWithLimit(response, MAX_MANIFEST_SIZE);
-      const manifest = JSON.parse(buffer.toString('utf8')) as WebManifest;
-      if (manifest.icons && Array.isArray(manifest.icons)) {
-        for (const icon of manifest.icons) {
-          if (icon.src) {
-            favicons.push({
-              url: resolveUrl(icon.src, baseUrl),
-              size: parseSizes(icon.sizes),
-              format: icon.type,
-              source: 'manifest',
-              score: 40,
-            });
-          }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return favicons;
+    }
+
+    const buffer = await readResponseBufferWithLimit(response, MAX_MANIFEST_SIZE);
+    const manifest = JSON.parse(buffer.toString('utf8')) as WebManifest;
+    if (manifest.icons && Array.isArray(manifest.icons)) {
+      for (const icon of manifest.icons) {
+        if (icon.src) {
+          favicons.push({
+            url: resolveUrl(icon.src, baseUrl),
+            size: parseSizes(icon.sizes),
+            format: icon.type,
+            source: 'manifest',
+            score: 40,
+          });
         }
       }
     }
@@ -435,7 +439,10 @@ export async function fetchBestFavicon(
           signal: withTimeout(config.REQUEST_TIMEOUT, signal),
         });
 
-        if (!response.ok) continue;
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          continue;
+        }
 
         buffer = await readResponseBufferWithLimit(response, config.MAX_IMAGE_SIZE);
       }

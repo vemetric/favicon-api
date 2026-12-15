@@ -9,13 +9,16 @@ import { createApp } from '../../src/index';
 import { initializeFallbackImage } from '../../src/lib/fallback-image';
 import { fetchBestFavicon } from '../../src/lib/favicon-finder';
 import {
+  clearDnsCache,
   isAllowedUrl,
   isPrivateIp,
   readResponseBufferWithLimit,
   resolveAndValidateUrl,
+  resolveHostname,
   ResponseTooLargeError,
   safeFetch,
   SsrfError,
+  type AsyncDnsResolver,
   type DnsLookupFn,
 } from '../../src/lib/ssrf';
 import { queryParamsSchema } from '../../src/lib/validators';
@@ -28,6 +31,7 @@ const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  clearDnsCache();
 });
 
 describe('isPrivateIp', () => {
@@ -236,7 +240,7 @@ describe('isAllowedUrl & queryParamsSchema', () => {
 
 describe('resolveAndValidateUrl & safeFetch', () => {
   test('blocks hostnames whose DNS resolves to a private IP', async () => {
-    const privateLookup: DnsLookupFn = async () => [{ address: '169.254.169.254', family: 4 }];
+    const privateLookup: DnsLookupFn = async () => ['169.254.169.254'];
 
     await expect(
       resolveAndValidateUrl('https://rebind.example/icon.png', {
@@ -247,10 +251,7 @@ describe('resolveAndValidateUrl & safeFetch', () => {
   });
 
   test('blocks hostnames when any resolved DNS record is private (dual-record bypass)', async () => {
-    const mixedLookup: DnsLookupFn = async () => [
-      { address: '93.184.216.34', family: 4 },
-      { address: '10.0.0.5', family: 4 },
-    ];
+    const mixedLookup: DnsLookupFn = async () => ['93.184.216.34', '10.0.0.5'];
 
     await expect(
       resolveAndValidateUrl('https://dual.example/icon.png', {
@@ -284,7 +285,7 @@ describe('resolveAndValidateUrl & safeFetch', () => {
       return Promise.resolve(new Response('secret', { status: 200 }));
     }) as typeof fetch;
 
-    const publicLookup: DnsLookupFn = async () => [{ address: '93.184.216.34', family: 4 }];
+    const publicLookup: DnsLookupFn = async () => ['93.184.216.34'];
     const config = createTestConfig({ BLOCK_PRIVATE_IPS: true, MAX_REDIRECTS: 5 });
 
     await expect(
@@ -317,9 +318,9 @@ describe('resolveAndValidateUrl & safeFetch', () => {
 
     const dnsLookup: DnsLookupFn = async (hostname) => {
       if (hostname === 'public.example') {
-        return [{ address: '93.184.216.34', family: 4 }];
+        return ['93.184.216.34'];
       }
-      return [{ address: '127.0.0.1', family: 4 }];
+      return ['127.0.0.1'];
     };
 
     const config = createTestConfig({ BLOCK_PRIVATE_IPS: true, MAX_REDIRECTS: 5 });
@@ -342,7 +343,7 @@ describe('resolveAndValidateUrl & safeFetch', () => {
       return Promise.resolve(new Response('ok', { status: 200 }));
     }) as typeof fetch;
 
-    const publicLookup: DnsLookupFn = async () => [{ address: '93.184.216.34', family: 4 }];
+    const publicLookup: DnsLookupFn = async () => ['93.184.216.34'];
 
     const okResult = await safeFetch(
       'https://public.example/hop1',
@@ -376,24 +377,6 @@ describe('resolveAndValidateUrl & safeFetch', () => {
       expect(error).toBeInstanceOf(Error);
       expect(error).not.toBeInstanceOf(SsrfError);
     }
-  });
-
-  test('returns validated IP addresses from resolveAndValidateUrl for socket pinning', async () => {
-    const publicLookup: DnsLookupFn = async () => [
-      { address: '93.184.216.34', family: 4 },
-      { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
-    ];
-
-    const target = await resolveAndValidateUrl('https://public.example/icon.png', {
-      blockPrivateIps: true,
-      dnsLookup: publicLookup,
-    });
-
-    expect(target.url.hostname).toBe('public.example');
-    expect(target.addresses).toEqual([
-      { address: '93.184.216.34', family: 4 },
-      { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
-    ]);
   });
 });
 
@@ -585,5 +568,124 @@ describe('End-to-end SSRF protection on routes and favicon fetching', () => {
 
     expect(result?.url).toBe('https://93.184.216.34/favicon.svg');
     expect(fetchedUrls).toEqual(['https://93.184.216.34/favicon.svg']);
+  });
+
+  test('fetchBestFavicon cancels non-OK response bodies before trying the next candidate', async () => {
+    const config = createTestConfig({ BLOCK_PRIVATE_IPS: true });
+    let cancelled = false;
+
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (url === 'https://93.184.216.34/missing.png') {
+        const stream = new ReadableStream<Uint8Array>({
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 404 }));
+      }
+      return Promise.resolve(
+        new Response(VALID_SVG, { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+      );
+    }) as typeof fetch;
+
+    const result = await fetchBestFavicon(
+      [
+        { url: 'https://93.184.216.34/missing.png', source: 'link-tag', score: 100 },
+        { url: 'https://93.184.216.34/favicon.svg', source: 'fallback', score: 10 },
+      ],
+      config
+    );
+
+    expect(result?.url).toBe('https://93.184.216.34/favicon.svg');
+    expect(cancelled).toBe(true);
+  });
+});
+
+describe('resolveHostname', () => {
+  test('combines A and AAAA records, deduplicates in-flight lookups, and caches positive TTLs', async () => {
+    let resolve4Calls = 0;
+    let resolve6Calls = 0;
+    const resolver: AsyncDnsResolver = {
+      resolve4: async () => {
+        resolve4Calls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return [{ address: '93.184.216.34', ttl: 60 }];
+      },
+      resolve6: async () => {
+        resolve6Calls += 1;
+        return [{ address: '2606:2800:220:1:248:1893:25c8:1946', ttl: 60 }];
+      },
+    };
+
+    const concurrent = await Promise.all(
+      Array.from({ length: 4 }, () => resolveHostname('shared.example', resolver))
+    );
+    expect(resolve4Calls).toBe(1);
+    expect(resolve6Calls).toBe(1);
+    for (const addrs of concurrent) {
+      expect(addrs).toEqual(['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946']);
+    }
+
+    // Subsequent lookup hits the cache
+    expect(await resolveHostname('shared.example', resolver)).toEqual([
+      '93.184.216.34',
+      '2606:2800:220:1:248:1893:25c8:1946',
+    ]);
+    expect(resolve4Calls).toBe(1);
+    expect(resolve6Calls).toBe(1);
+  });
+
+  test('supports IPv4-only and IPv6-only hosts when the other family returns ENODATA or ENOTFOUND', async () => {
+    const v4Only: AsyncDnsResolver = {
+      resolve4: async () => [{ address: '93.184.216.34', ttl: 30 }],
+      resolve6: async () => {
+        throw Object.assign(new Error('no AAAA'), { code: 'ENODATA' });
+      },
+    };
+    const v6Only: AsyncDnsResolver = {
+      resolve4: async () => {
+        throw Object.assign(new Error('no A'), { code: 'ENOTFOUND' });
+      },
+      resolve6: async () => [{ address: '2606:2800:220:1:248:1893:25c8:1946', ttl: 30 }],
+    };
+
+    expect(await resolveHostname('v4-only.example', v4Only)).toEqual(['93.184.216.34']);
+    expect(await resolveHostname('v6-only.example', v6Only)).toEqual([
+      '2606:2800:220:1:248:1893:25c8:1946',
+    ]);
+  });
+
+  test('does not cache records with TTL 0', async () => {
+    let calls = 0;
+    const resolver: AsyncDnsResolver = {
+      resolve4: async () => {
+        calls += 1;
+        return [{ address: '93.184.216.34', ttl: 0 }];
+      },
+      resolve6: async () => {
+        throw Object.assign(new Error('no AAAA'), { code: 'ENODATA' });
+      },
+    };
+
+    await resolveHostname('zero-ttl.example', resolver);
+    await resolveHostname('zero-ttl.example', resolver);
+    expect(calls).toBe(2);
+  });
+
+  test('fails closed when either address family fails with a non-ENODATA/ENOTFOUND error', async () => {
+    for (const code of ['ETIMEOUT', 'ESERVFAIL', 'EREFUSED']) {
+      clearDnsCache();
+      const resolver: AsyncDnsResolver = {
+        resolve4: async () => [{ address: '93.184.216.34', ttl: 60 }],
+        resolve6: async () => {
+          throw Object.assign(new Error(code), { code });
+        },
+      };
+
+      await expect(resolveHostname(`partial-${code}.example`, resolver)).rejects.toThrow(
+        'Failed to resolve hostname'
+      );
+    }
   });
 });
