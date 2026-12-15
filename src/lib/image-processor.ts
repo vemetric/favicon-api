@@ -8,16 +8,27 @@ import sharp from 'sharp';
 import { sharpsFromIco } from 'sharp-ico';
 import type { ImageProcessOptions, ProcessedImage } from '../types';
 import { detectFormatFromBuffer, isIco, isSvg, isGif } from './format-detector';
-import isAnimated from 'is-animated';
 
 sharp.cache({ files: 0, items: 20, memory: 20 });
+
+export interface ImageMetadata {
+  format?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface ImageValidationResult {
+  valid: boolean;
+  metadata?: ImageMetadata;
+}
 
 /**
  * Process image: resize, convert format, optimize
  */
 export async function processImage(
   imageData: Buffer,
-  options: ImageProcessOptions
+  options: ImageProcessOptions,
+  precomputedMetadata?: ImageMetadata
 ): Promise<ProcessedImage> {
   try {
     // Handle SVG pass-through
@@ -44,45 +55,15 @@ export async function processImage(
       // If format conversion to raster is requested, rasterize the SVG
     }
 
-    // Handle animated images pass-through, because else we would lose the animation with sharp processing
-    // Pass through animated images unless format conversion is requested
-    if (isAnimated(imageData)) {
-      if (!options.format && !options.size) {
-        // Get metadata to extract dimensions
-        try {
-          const metadata = await sharp(imageData).metadata();
-          return {
-            data: imageData,
-            format: 'gif',
-            width: metadata.width || 0,
-            height: metadata.height || 0,
-            bytes: imageData.length,
-          };
-        } catch {
-          // If metadata fails, return as-is
-          return {
-            data: imageData,
-            format: 'gif',
-            width: 0,
-            height: 0,
-            bytes: imageData.length,
-          };
-        }
-      }
-    }
-
     // Handle ICO files specially since Sharp doesn't support them natively
-    let workingBuffer = imageData;
-    let originalMetadata: sharp.Metadata | null = null;
-    let detectedFormat = 'png';
-
     if (isIco(imageData)) {
       try {
         // Convert ICO to Sharp instance(s), get the largest one
         const sharpInstances = await sharpsFromIco(imageData);
         if (sharpInstances.length > 0) {
-          // Find the largest icon by examining metadata of all instances
+          // Find the largest icon by examining metadata of all instances once
           let largestSharp: Sharp | null = null;
+          let largestMetadata: sharp.Metadata | null = null;
           let largestSize = 0;
 
           for (const sharpInstance of sharpInstances) {
@@ -95,48 +76,90 @@ export async function processImage(
             if (size > largestSize) {
               largestSize = size;
               largestSharp = sharpInstance;
+              largestMetadata = metadata;
             }
           }
 
-          detectedFormat = 'ico';
-          if (!largestSharp) {
+          if (!largestSharp || !largestMetadata) {
             throw new Error('No valid Sharp instance found in ICO');
           }
 
-          originalMetadata = await largestSharp.metadata();
+          let pipeline = largestSharp;
 
-          // Convert the Sharp instance to a buffer for further processing
-          workingBuffer = await largestSharp.png().toBuffer();
-        }
-      } catch {
-        // If ICO parsing fails, fall back to original behavior
-        detectedFormat = 'ico';
-      }
-    }
+          if (options.size) {
+            pipeline = pipeline.resize(options.size, options.size, {
+              fit: 'contain',
+              background: { r: 0, g: 0, b: 0, alpha: 0 },
+            });
+          }
 
-    // Try to get original metadata first (helps with error recovery)
-    if (!originalMetadata) {
-      try {
-        originalMetadata = await sharp(workingBuffer).metadata();
-        detectedFormat = originalMetadata.format || 'png';
-      } catch {
-        // If we can't read metadata, try to detect format from buffer
-        detectedFormat = detectFormatFromBuffer(imageData);
+          if (options.format) {
+            pipeline = applyFormat(pipeline, options.format, options.quality);
+          } else {
+            // Raw RGBA icons from sharpsFromIco need an explicit encoded output format
+            pipeline = pipeline.png();
+          }
 
-        // If it's an unsupported format and no processing is requested, return as-is
-        if (!options.size && !options.format) {
+          const { data: outputBuffer, info } = await pipeline.toBuffer({
+            resolveWithObject: true,
+          });
+
           return {
-            data: imageData,
-            format: detectedFormat,
-            width: originalMetadata?.width || 0,
-            height: originalMetadata?.height || 0,
-            bytes: imageData.length,
+            data: outputBuffer,
+            format: info.format || options.format || 'png',
+            width: info.width || largestMetadata.width || 0,
+            height: info.height || largestMetadata.height || 0,
+            bytes: outputBuffer.length,
           };
         }
+      } catch {
+        // If ICO parsing fails, fall back to original ICO buffer
+      }
+
+      return {
+        data: imageData,
+        format: 'ico',
+        width: 0,
+        height: 0,
+        bytes: imageData.length,
+      };
+    }
+
+    // Non-ICO raster pass-through (also preserves animated GIF/WebP/APNG):
+    // when neither size nor format is requested, return the original buffer directly.
+    if (!options.size && !options.format) {
+      if (precomputedMetadata) {
+        return {
+          data: imageData,
+          format: precomputedMetadata.format || detectFormatFromBuffer(imageData),
+          width: precomputedMetadata.width || 0,
+          height: precomputedMetadata.height || 0,
+          bytes: imageData.length,
+        };
+      }
+
+      try {
+        const originalMetadata = await sharp(imageData).metadata();
+        return {
+          data: imageData,
+          format: originalMetadata.format || detectFormatFromBuffer(imageData),
+          width: originalMetadata.width || 0,
+          height: originalMetadata.height || 0,
+          bytes: imageData.length,
+        };
+      } catch {
+        const detectedFormat = detectFormatFromBuffer(imageData);
+        return {
+          data: imageData,
+          format: detectedFormat,
+          width: 0,
+          height: 0,
+          bytes: imageData.length,
+        };
       }
     }
 
-    let pipeline = sharp(workingBuffer);
+    let pipeline = sharp(imageData);
 
     // Resize if size is specified
     if (options.size) {
@@ -151,15 +174,14 @@ export async function processImage(
       pipeline = applyFormat(pipeline, options.format, options.quality);
     }
 
-    // Process the image
-    const outputBuffer = await pipeline.toBuffer();
-    const outputMetadata = await sharp(outputBuffer).metadata();
+    // Process the image and read output info in a single pass
+    const { data: outputBuffer, info } = await pipeline.toBuffer({ resolveWithObject: true });
 
     return {
       data: outputBuffer,
-      format: outputMetadata.format || options.format || detectedFormat,
-      width: outputMetadata.width || 0,
-      height: outputMetadata.height || 0,
+      format: info.format || options.format || detectFormatFromBuffer(imageData),
+      width: info.width || 0,
+      height: info.height || 0,
       bytes: outputBuffer.length,
     };
   } catch {
@@ -215,23 +237,28 @@ function applyFormat(pipeline: sharp.Sharp, format: string, quality?: number): s
 }
 
 /**
+ * Validate that buffer contains valid image data and return Sharp metadata when parsed.
+ * Callers can forward `metadata` to `processImage` to avoid a second metadata read.
+ */
+export async function validateImageWithMetadata(buffer: Buffer): Promise<ImageValidationResult> {
+  try {
+    if (isSvg(buffer) || isIco(buffer) || isGif(buffer)) {
+      return { valid: true };
+    }
+
+    const metadata = await sharp(buffer).metadata();
+    return { valid: true, metadata };
+  } catch {
+    return { valid: false };
+  }
+}
+
+/**
  * Validate that buffer contains valid image data
  */
 export async function validateImage(buffer: Buffer): Promise<boolean> {
-  try {
-    if (isSvg(buffer) || isIco(buffer)) {
-      return true;
-    }
-
-    if (isGif(buffer)) {
-      return true;
-    }
-
-    await sharp(buffer).metadata();
-    return true;
-  } catch {
-    return false;
-  }
+  const { valid } = await validateImageWithMetadata(buffer);
+  return valid;
 }
 
 /**
