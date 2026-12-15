@@ -3,7 +3,6 @@
  * Finds and ranks favicons from various sources
  */
 
-import * as cheerio from 'cheerio';
 import type { FaviconSource, WebManifest } from '../types';
 import type { AppConfig } from './config';
 import { parseDataUrl, validateImage } from './image-processor';
@@ -11,7 +10,11 @@ import { isDataUrl } from './validators';
 import { withTimeout } from './abort-signal';
 import { safeFetch, readResponseBufferWithLimit } from './ssrf';
 
-const MAX_HTML_SIZE = 10 * 1024 * 1024; // 10 MB
+/**
+ * Maximum HTML bytes read when looking for favicon `<link>` tags before
+ * cancelling the remaining response stream (e.g., if `</head>` / `<body>` are omitted).
+ */
+export const MAX_HTML_HEAD_SIZE = 512 * 1024; // 512 KB
 const MAX_MANIFEST_SIZE = 1 * 1024 * 1024; // 1 MB
 
 /**
@@ -82,19 +85,12 @@ export async function findFavicons(
   const manifestTimeout = Math.round(config.REQUEST_TIMEOUT * 0.4);
 
   const htmlPromise = fetchHtml(targetUrl, config, htmlTimeout, browserUaDelay, signal)
-    .then(({ html, finalUrl }) => {
-      // Resolve link tags against the final URL after redirects
-      const finalParsedUrl = new URL(finalUrl);
-      const finalBaseUrl = `${finalParsedUrl.protocol}//${finalParsedUrl.host}`;
-      const linkTagFavicons = extractFromLinkTags(cheerio.load(html), finalBaseUrl);
-
-      return {
-        linkTagFavicons,
-        finalHost: finalParsedUrl.host,
-        finalBaseUrl,
-        htmlTimedOut: false,
-      };
-    })
+    .then(({ favicons: linkTagFavicons, finalHost, finalBaseUrl }) => ({
+      linkTagFavicons,
+      finalHost,
+      finalBaseUrl,
+      htmlTimedOut: false,
+    }))
     .catch((error: unknown) => ({
       linkTagFavicons: [] as FaviconSource[],
       finalHost: null,
@@ -179,8 +175,15 @@ function pushFallbacks(
   });
 }
 
+interface HtmlDiscoveryResult {
+  favicons: FaviconSource[];
+  finalHost: string;
+  finalBaseUrl: string;
+}
+
 /**
- * Fetch HTML content from URL and return final URL after redirects.
+ * Fetch HTML from URL, stream its `<head>` to extract favicon `<link>` tags,
+ * and return the resolved host/base URL after redirects.
  * Tries the honest USER_AGENT first. A request with BROWSER_USER_AGENT starts as soon as
  * that one fails, or alongside it once it has been pending for `browserUaDelay` ms
  * (some sites stall non-browser clients instead of rejecting them). Both share one
@@ -192,7 +195,7 @@ async function fetchHtml(
   timeout: number,
   browserUaDelay: number,
   signal?: AbortSignal
-): Promise<{ html: string; finalUrl: string }> {
+): Promise<HtmlDiscoveryResult> {
   const deadline = withTimeout(timeout, signal);
   // Aborts whichever request is still running once one has succeeded
   const settled = new AbortController();
@@ -233,7 +236,7 @@ async function requestHtml(
   config: AppConfig,
   userAgent: string,
   signal: AbortSignal
-): Promise<{ html: string; finalUrl: string }> {
+): Promise<HtmlDiscoveryResult> {
   const { response, finalUrl } = await safeFetch(url, config, {
     headers: {
       'User-Agent': userAgent,
@@ -248,46 +251,282 @@ async function requestHtml(
     throw new Error(`HTTP ${response.status}`);
   }
 
-  const buffer = await readResponseBufferWithLimit(response, MAX_HTML_SIZE);
-  return { html: buffer.toString('utf8'), finalUrl };
+  // Resolve link tags against the final URL after redirects
+  const finalParsedUrl = new URL(finalUrl);
+  const finalBaseUrl = `${finalParsedUrl.protocol}//${finalParsedUrl.host}`;
+  const favicons = await extractLinkTagsFromResponse(response, finalBaseUrl, { signal });
+
+  return {
+    favicons,
+    finalHost: finalParsedUrl.host,
+    finalBaseUrl,
+  };
+}
+
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+};
+
+function isValidCodePoint(codePoint: number): boolean {
+  return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff;
 }
 
 /**
- * Extract favicon URLs from link tags
+ * Decode common HTML entities in attribute values (HTMLRewriter preserves raw
+ * entity encoding inside `element.getAttribute()`).
  */
-function extractFromLinkTags($: cheerio.CheerioAPI, baseUrl: string): FaviconSource[] {
+function decodeHtmlEntities(value: string): string {
+  if (!value.includes('&')) {
+    return value;
+  }
+
+  return value.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (match, entity: string) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const codePoint = Number.parseInt(entity.slice(2), 16);
+      return isValidCodePoint(codePoint) ? String.fromCodePoint(codePoint) : match;
+    }
+    if (entity.startsWith('#')) {
+      const codePoint = Number.parseInt(entity.slice(1), 10);
+      return isValidCodePoint(codePoint) ? String.fromCodePoint(codePoint) : match;
+    }
+    return NAMED_HTML_ENTITIES[entity.toLowerCase()] ?? match;
+  });
+}
+
+function buildFaviconFromLinkElement(
+  element: HTMLRewriterTypes.Element,
+  baseUrl: string
+): FaviconSource | null {
+  const rawHref = element.getAttribute('href');
+  if (!rawHref) return null;
+
+  const href = decodeHtmlEntities(rawHref);
+  if (!href) return null;
+
+  const sizes = element.getAttribute('sizes') ?? undefined;
+  let type = element.getAttribute('type') || '';
+  const rel = element.getAttribute('rel') || '';
+
+  if (!type) {
+    if (isDataUrl(href)) {
+      const mimeMatch = href.match(/^data:([^;,]+)/i);
+      if (mimeMatch && mimeMatch[1]) {
+        type = mimeMatch[1];
+      }
+    } else {
+      type = href.split('.').pop() || '';
+    }
+  }
+
+  const size = parseSizes(sizes);
+  const score = calculateScore(size, type, rel);
+
+  return {
+    url: resolveUrl(href, baseUrl),
+    size,
+    format: type,
+    source: 'link-tag',
+    score,
+  };
+}
+
+/**
+ * Stream an HTML response through Bun's HTMLRewriter (lol-html) to extract
+ * favicon `<link>` tags without buffering the full page or building a DOM tree.
+ * Stops and cancels the remaining response stream as soon as `</head>` or
+ * `<body>` is encountered, or once `maxBytes` have been read.
+ */
+export async function extractLinkTagsFromResponse(
+  response: Response,
+  baseUrl: string,
+  options: { maxBytes?: number; signal?: AbortSignal } = {}
+): Promise<FaviconSource[]> {
+  const maxBytes = options.maxBytes ?? MAX_HTML_HEAD_SIZE;
+  const signal = options.signal;
   const favicons: FaviconSource[] = [];
+  let headEnded = false;
 
-  $('link[rel*="icon"]').each((_, element) => {
-    const href = $(element).attr('href');
-    if (!href) return;
-
-    const sizes = $(element).attr('sizes');
-    let type = $(element).attr('type') || '';
-    const rel = $(element).attr('rel') || '';
-
-    if (!type) {
-      if (isDataUrl(href)) {
-        const mimeMatch = href.match(/^data:([^;,]+)/);
-        if (mimeMatch && mimeMatch[1]) {
-          type = mimeMatch[1];
+  const rewriter = new HTMLRewriter()
+    .on('link[rel*="icon" i]', {
+      element(element) {
+        if (headEnded) return;
+        const favicon = buildFaviconFromLinkElement(element, baseUrl);
+        if (favicon) {
+          favicons.push(favicon);
         }
-      } else {
-        type = href.split('.').pop() || '';
+      },
+    })
+    .on('head', {
+      element(element) {
+        element.onEndTag(() => {
+          headEnded = true;
+        });
+      },
+    })
+    .on('body', {
+      element() {
+        headEnded = true;
+      },
+    });
+
+  if (!response.body) {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+    }
+    const arrayBuffer = await response.arrayBuffer();
+    if (arrayBuffer.byteLength === 0) {
+      return favicons;
+    }
+    const bytes =
+      arrayBuffer.byteLength > maxBytes
+        ? new Uint8Array(arrayBuffer, 0, maxBytes)
+        : new Uint8Array(arrayBuffer);
+    rewriter.transform(bytes);
+    return favicons;
+  }
+
+  const upstream = response.body.getReader();
+  let totalBytes = 0;
+  let upstreamClosed = false;
+  let streamClosed = false;
+
+  const cancelUpstream = async (reason?: unknown): Promise<void> => {
+    if (upstreamClosed) return;
+    upstreamClosed = true;
+    await upstream.cancel(reason).catch(() => {});
+  };
+
+  const onAbort = (): void => {
+    void cancelUpstream(signal?.reason);
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      await cancelUpstream(signal.reason);
+      upstream.releaseLock();
+      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  const boundedStream = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        try {
+          while (true) {
+            if (streamClosed) {
+              return;
+            }
+
+            if (signal?.aborted) {
+              await cancelUpstream(signal.reason);
+              if (!streamClosed) {
+                streamClosed = true;
+                controller.error(
+                  signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+                );
+              }
+              return;
+            }
+
+            if (headEnded || totalBytes >= maxBytes) {
+              await cancelUpstream();
+              if (!streamClosed) {
+                streamClosed = true;
+                controller.close();
+              }
+              return;
+            }
+
+            const { done, value } = await upstream.read();
+
+            if (streamClosed) {
+              return;
+            }
+
+            if (signal?.aborted) {
+              await cancelUpstream(signal.reason);
+              if (!streamClosed) {
+                streamClosed = true;
+                controller.error(
+                  signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+                );
+              }
+              return;
+            }
+
+            if (done) {
+              upstreamClosed = true;
+              streamClosed = true;
+              controller.close();
+              return;
+            }
+
+            if (!value || value.byteLength === 0) {
+              continue;
+            }
+
+            const remaining = maxBytes - totalBytes;
+            if (value.byteLength >= remaining) {
+              totalBytes += remaining;
+              controller.enqueue(value.subarray(0, remaining));
+              await cancelUpstream();
+              if (!streamClosed) {
+                streamClosed = true;
+                controller.close();
+              }
+              return;
+            }
+
+            totalBytes += value.byteLength;
+            controller.enqueue(value);
+            return;
+          }
+        } catch (error) {
+          await cancelUpstream(error);
+          if (!streamClosed) {
+            streamClosed = true;
+            controller.error(error);
+          }
+        }
+      },
+      async cancel(reason) {
+        streamClosed = true;
+        await cancelUpstream(reason);
+      },
+    },
+    { highWaterMark: 0 }
+  );
+
+  const transformed = rewriter.transform(new Response(boundedStream));
+  const outReader = transformed.body?.getReader();
+
+  try {
+    if (outReader) {
+      while (true) {
+        const { done } = await outReader.read();
+        if (done || headEnded) {
+          if (!done) {
+            await outReader.cancel().catch(() => {});
+          }
+          break;
+        }
       }
     }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    outReader?.releaseLock();
+    await cancelUpstream();
+    upstream.releaseLock();
+  }
 
-    const size = parseSizes(sizes);
-    const score = calculateScore(size, type, rel);
-
-    favicons.push({
-      url: resolveUrl(href, baseUrl),
-      size,
-      format: type,
-      source: 'link-tag',
-      score,
-    });
-  });
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
 
   return favicons;
 }
@@ -345,7 +584,7 @@ async function extractFromManifest(
 function parseSizes(sizes: string | undefined): number | undefined {
   if (!sizes) return undefined;
 
-  const match = sizes.match(/(\d+)x\d+/);
+  const match = sizes.match(/(\d+)x\d+/i);
   return match && match[1] ? parseInt(match[1], 10) : undefined;
 }
 
@@ -354,9 +593,11 @@ function parseSizes(sizes: string | undefined): number | undefined {
  */
 function calculateScore(size: number | undefined, type: string | undefined, rel: string): number {
   let score = 50;
+  const normalizedType = type?.toLowerCase();
+  const normalizedRel = rel.toLowerCase();
 
   // Prefer SVG (vector, scales perfectly)
-  if (type?.includes('svg')) {
+  if (normalizedType?.includes('svg')) {
     score += 100;
   }
 
@@ -371,14 +612,14 @@ function calculateScore(size: number | undefined, type: string | undefined, rel:
   }
 
   // Format preference
-  if (type?.includes('png')) score += 20;
-  else if (type?.includes('webp')) score += 15;
-  else if (type?.includes('gif')) score += 10;
-  else if (type?.includes('ico')) score += 5;
+  if (normalizedType?.includes('png')) score += 20;
+  else if (normalizedType?.includes('webp')) score += 15;
+  else if (normalizedType?.includes('gif')) score += 10;
+  else if (normalizedType?.includes('ico')) score += 5;
 
   // Rel attribute preference
-  if (rel.includes('apple-touch-icon')) score += 10;
-  if (rel.includes('mask-icon')) score -= 10; // Usually monochrome
+  if (normalizedRel.includes('apple-touch-icon')) score += 10;
+  if (normalizedRel.includes('mask-icon')) score -= 10; // Usually monochrome
 
   return score;
 }
