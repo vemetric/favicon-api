@@ -3,15 +3,14 @@
  * Finds and ranks favicons from various sources
  */
 
-import * as cheerio from 'cheerio';
 import type { FaviconSource, WebManifest } from '../types';
 import type { AppConfig } from './config';
 import { parseDataUrl, validateImage } from './image-processor';
 import { isDataUrl } from './validators';
 import { withTimeout } from './abort-signal';
 import { safeFetch, readResponseBufferWithLimit } from './ssrf';
+import { extractIconLinksFromResponse, type HtmlIconLink } from './html-head-parser';
 
-const MAX_HTML_SIZE = 10 * 1024 * 1024; // 10 MB
 const MAX_MANIFEST_SIZE = 1 * 1024 * 1024; // 1 MB
 
 /**
@@ -82,19 +81,12 @@ export async function findFavicons(
   const manifestTimeout = Math.round(config.REQUEST_TIMEOUT * 0.4);
 
   const htmlPromise = fetchHtml(targetUrl, config, htmlTimeout, browserUaDelay, signal)
-    .then(({ html, finalUrl }) => {
-      // Resolve link tags against the final URL after redirects
-      const finalParsedUrl = new URL(finalUrl);
-      const finalBaseUrl = `${finalParsedUrl.protocol}//${finalParsedUrl.host}`;
-      const linkTagFavicons = extractFromLinkTags(cheerio.load(html), finalBaseUrl);
-
-      return {
-        linkTagFavicons,
-        finalHost: finalParsedUrl.host,
-        finalBaseUrl,
-        htmlTimedOut: false,
-      };
-    })
+    .then(({ favicons: linkTagFavicons, finalHost, finalBaseUrl }) => ({
+      linkTagFavicons,
+      finalHost,
+      finalBaseUrl,
+      htmlTimedOut: false,
+    }))
     .catch((error: unknown) => ({
       linkTagFavicons: [] as FaviconSource[],
       finalHost: null,
@@ -179,8 +171,15 @@ function pushFallbacks(
   });
 }
 
+interface HtmlDiscoveryResult {
+  favicons: FaviconSource[];
+  finalHost: string;
+  finalBaseUrl: string;
+}
+
 /**
- * Fetch HTML content from URL and return final URL after redirects.
+ * Fetch HTML from URL, stream its `<head>` to extract favicon `<link>` tags,
+ * and return the resolved host/base URL after redirects.
  * Tries the honest USER_AGENT first. A request with BROWSER_USER_AGENT starts as soon as
  * that one fails, or alongside it once it has been pending for `browserUaDelay` ms
  * (some sites stall non-browser clients instead of rejecting them). Both share one
@@ -192,7 +191,7 @@ async function fetchHtml(
   timeout: number,
   browserUaDelay: number,
   signal?: AbortSignal
-): Promise<{ html: string; finalUrl: string }> {
+): Promise<HtmlDiscoveryResult> {
   const deadline = withTimeout(timeout, signal);
   // Aborts whichever request is still running once one has succeeded
   const settled = new AbortController();
@@ -233,7 +232,7 @@ async function requestHtml(
   config: AppConfig,
   userAgent: string,
   signal: AbortSignal
-): Promise<{ html: string; finalUrl: string }> {
+): Promise<HtmlDiscoveryResult> {
   const { response, finalUrl } = await safeFetch(url, config, {
     headers: {
       'User-Agent': userAgent,
@@ -248,48 +247,46 @@ async function requestHtml(
     throw new Error(`HTTP ${response.status}`);
   }
 
-  const buffer = await readResponseBufferWithLimit(response, MAX_HTML_SIZE);
-  return { html: buffer.toString('utf8'), finalUrl };
+  // Resolve link tags against the final URL after redirects
+  const finalParsedUrl = new URL(finalUrl);
+  const finalBaseUrl = `${finalParsedUrl.protocol}//${finalParsedUrl.host}`;
+  const links = await extractIconLinksFromResponse(response, { signal });
+  const favicons = links.map((link) => mapLinkToFavicon(link, finalBaseUrl));
+
+  return {
+    favicons,
+    finalHost: finalParsedUrl.host,
+    finalBaseUrl,
+  };
 }
 
 /**
- * Extract favicon URLs from link tags
+ * Convert a parsed HTML `<link>` icon descriptor into a scored FaviconSource
  */
-function extractFromLinkTags($: cheerio.CheerioAPI, baseUrl: string): FaviconSource[] {
-  const favicons: FaviconSource[] = [];
+function mapLinkToFavicon(link: HtmlIconLink, baseUrl: string): FaviconSource {
+  let type = link.type;
 
-  $('link[rel*="icon"]').each((_, element) => {
-    const href = $(element).attr('href');
-    if (!href) return;
-
-    const sizes = $(element).attr('sizes');
-    let type = $(element).attr('type') || '';
-    const rel = $(element).attr('rel') || '';
-
-    if (!type) {
-      if (isDataUrl(href)) {
-        const mimeMatch = href.match(/^data:([^;,]+)/);
-        if (mimeMatch && mimeMatch[1]) {
-          type = mimeMatch[1];
-        }
-      } else {
-        type = href.split('.').pop() || '';
+  if (!type) {
+    if (isDataUrl(link.href)) {
+      const mimeMatch = link.href.match(/^data:([^;,]+)/i);
+      if (mimeMatch && mimeMatch[1]) {
+        type = mimeMatch[1];
       }
+    } else {
+      type = link.href.split('.').pop() || '';
     }
+  }
 
-    const size = parseSizes(sizes);
-    const score = calculateScore(size, type, rel);
+  const size = parseSizes(link.sizes);
+  const score = calculateScore(size, type, link.rel);
 
-    favicons.push({
-      url: resolveUrl(href, baseUrl),
-      size,
-      format: type,
-      source: 'link-tag',
-      score,
-    });
-  });
-
-  return favicons;
+  return {
+    url: resolveUrl(link.href, baseUrl),
+    size,
+    format: type,
+    source: 'link-tag',
+    score,
+  };
 }
 
 /**
@@ -345,7 +342,7 @@ async function extractFromManifest(
 function parseSizes(sizes: string | undefined): number | undefined {
   if (!sizes) return undefined;
 
-  const match = sizes.match(/(\d+)x\d+/);
+  const match = sizes.match(/(\d+)x\d+/i);
   return match && match[1] ? parseInt(match[1], 10) : undefined;
 }
 
@@ -354,9 +351,11 @@ function parseSizes(sizes: string | undefined): number | undefined {
  */
 function calculateScore(size: number | undefined, type: string | undefined, rel: string): number {
   let score = 50;
+  const normalizedType = type?.toLowerCase();
+  const normalizedRel = rel.toLowerCase();
 
   // Prefer SVG (vector, scales perfectly)
-  if (type?.includes('svg')) {
+  if (normalizedType?.includes('svg')) {
     score += 100;
   }
 
@@ -371,14 +370,14 @@ function calculateScore(size: number | undefined, type: string | undefined, rel:
   }
 
   // Format preference
-  if (type?.includes('png')) score += 20;
-  else if (type?.includes('webp')) score += 15;
-  else if (type?.includes('gif')) score += 10;
-  else if (type?.includes('ico')) score += 5;
+  if (normalizedType?.includes('png')) score += 20;
+  else if (normalizedType?.includes('webp')) score += 15;
+  else if (normalizedType?.includes('gif')) score += 10;
+  else if (normalizedType?.includes('ico')) score += 5;
 
   // Rel attribute preference
-  if (rel.includes('apple-touch-icon')) score += 10;
-  if (rel.includes('mask-icon')) score -= 10; // Usually monochrome
+  if (normalizedRel.includes('apple-touch-icon')) score += 10;
+  if (normalizedRel.includes('mask-icon')) score -= 10; // Usually monochrome
 
   return score;
 }

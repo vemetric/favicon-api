@@ -285,7 +285,6 @@ Are you using the Favicon API and wanna be listed here? Feel free to file a Pull
 
 This project was mainly coded using [Claude Code](https://www.claude.com/product/claude-code). We're also using the following libraries:
 
-- [Bun](https://bun.sh) - Fast JavaScript runtime
+- [Bun](https://bun.sh) - Fast JavaScript runtime & streaming HTML parsing (`HTMLRewriter`)
 - [Hono](https://hono.dev) - Lightweight web framework
 - [Sharp](https://sharp.pixelplumbing.com) - Image processing
-- [Cheerio](https://cheerio.js.org) - HTML parsing
