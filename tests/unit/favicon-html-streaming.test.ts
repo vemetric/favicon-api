@@ -1,14 +1,15 @@
 /**
- * Unit tests for streaming HTML `<head>` parsing and `HTMLRewriter`-based
- * favicon `<link>` tag extraction.
+ * Unit tests for streaming HTML `<head>` parsing (`html-head-parser.ts`) and
+ * `findFavicons` integration with streamed `HTMLRewriter` link extraction.
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
   MAX_HTML_HEAD_SIZE,
-  extractLinkTagsFromResponse,
-  findFavicons,
-} from '../../src/lib/favicon-finder';
+  decodeHtmlEntities,
+  extractIconLinksFromResponse,
+} from '../../src/lib/html-head-parser';
+import { findFavicons } from '../../src/lib/favicon-finder';
 import { createTestConfig } from './test-config';
 
 const encoder = new TextEncoder();
@@ -69,7 +70,20 @@ function createTrackedResponse(
   };
 }
 
-describe('Streaming HTML head extraction (HTMLRewriter)', () => {
+function stubSinglePageFetch(url: string, response: Response, finalUrl?: string): void {
+  if (finalUrl) {
+    Object.defineProperty(response, 'url', { value: finalUrl });
+  }
+  globalThis.fetch = ((input: RequestInfo | URL) => {
+    const requested = input instanceof Request ? input.url : input.toString();
+    if (requested === url) {
+      return Promise.resolve(response);
+    }
+    return Promise.resolve(new Response('not found', { status: 404 }));
+  }) as typeof fetch;
+}
+
+describe('Streaming HTML head parser (HTMLRewriter)', () => {
   test('exits early and cancels the stream as soon as </head> is reached', async () => {
     const bodyChunk = '<div>' + 'x'.repeat(64 * 1024) + '</div>';
     const tracked = createTrackedResponse((index) => {
@@ -85,15 +99,16 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
       return null;
     });
 
-    const favicons = await extractLinkTagsFromResponse(tracked.response, 'https://example.com');
+    const links = await extractIconLinksFromResponse(tracked.response);
 
-    expect(favicons).toHaveLength(1);
-    expect(favicons[0]).toMatchObject({
-      url: 'https://example.com/favicon.svg',
-      format: 'image/svg+xml',
-      source: 'link-tag',
-      score: 150,
-    });
+    expect(links).toEqual([
+      {
+        href: '/favicon.svg',
+        rel: 'icon',
+        sizes: undefined,
+        type: 'image/svg+xml',
+      },
+    ]);
     expect(tracked.wasCancelled()).toBe(true);
     // Should cancel right after </head> without pulling the ~12 MB body
     expect(tracked.getChunksProduced()).toBeLessThanOrEqual(2);
@@ -109,17 +124,18 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
     });
 
     const start = Date.now();
-    const favicons = await extractLinkTagsFromResponse(tracked.response, 'https://example.com');
+    const links = await extractIconLinksFromResponse(tracked.response);
 
     expect(Date.now() - start).toBeLessThan(500);
     expect(tracked.wasCancelled()).toBe(true);
-    expect(favicons).toHaveLength(1);
-    expect(favicons[0]).toMatchObject({
-      url: 'https://example.com/fast.png',
-      size: 64,
-      format: 'png',
-      source: 'link-tag',
-    });
+    expect(links).toEqual([
+      {
+        href: '/fast.png',
+        rel: 'icon',
+        sizes: '64x64',
+        type: '',
+      },
+    ]);
   });
 
   test('handles </head> and <link> tags split across arbitrary chunk boundaries', async () => {
@@ -146,15 +162,16 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
     ];
 
     const tracked = createTrackedResponse((index) => chunks[index] ?? null);
-    const favicons = await extractLinkTagsFromResponse(tracked.response, 'https://example.com');
+    const links = await extractIconLinksFromResponse(tracked.response);
 
-    expect(favicons).toHaveLength(1);
-    expect(favicons[0]).toMatchObject({
-      url: 'https://example.com/split-icon.png',
-      size: 192,
-      format: 'png',
-      score: 140, // 50 base + 70 (192px) + 20 (png)
-    });
+    expect(links).toEqual([
+      {
+        href: '/split-icon.png',
+        rel: 'icon',
+        sizes: '192x192',
+        type: '',
+      },
+    ]);
     expect(tracked.wasCancelled()).toBe(true);
     // Stopped before reading the large trailing body chunks
     expect(tracked.getChunksProduced()).toBeLessThan(chunks.length);
@@ -174,10 +191,10 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
       return null;
     });
 
-    const favicons = await extractLinkTagsFromResponse(tracked.response, 'https://example.com');
+    const links = await extractIconLinksFromResponse(tracked.response);
 
-    expect(favicons).toHaveLength(1);
-    expect(favicons[0]?.url).toBe('https://example.com/no-head-close.ico');
+    expect(links).toHaveLength(1);
+    expect(links[0]?.href).toBe('/no-head-close.ico');
     expect(tracked.wasCancelled()).toBe(true);
     expect(tracked.getChunksProduced()).toBeLessThanOrEqual(3);
   });
@@ -188,15 +205,16 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
       { status: 200, headers: { 'Content-Type': 'text/html' } }
     );
 
-    const favicons = await extractLinkTagsFromResponse(response, 'https://example.com');
+    const links = await extractIconLinksFromResponse(response);
 
-    expect(favicons).toHaveLength(1);
-    expect(favicons[0]).toMatchObject({
-      url: 'https://example.com/relative/favicon.webp',
-      size: 128,
-      format: 'webp',
-      score: 125, // 50 base + 60 (128px) + 15 (webp)
-    });
+    expect(links).toEqual([
+      {
+        href: 'relative/favicon.webp',
+        rel: 'icon',
+        sizes: '128x128',
+        type: '',
+      },
+    ]);
   });
 
   test('ignores </head> and <body> inside <script> tags and HTML comments', async () => {
@@ -216,10 +234,10 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
       return null;
     });
 
-    const favicons = await extractLinkTagsFromResponse(tracked.response, 'https://example.com');
+    const links = await extractIconLinksFromResponse(tracked.response);
 
-    expect(favicons).toHaveLength(1);
-    expect(favicons[0]?.url).toBe('https://example.com/after-script.svg');
+    expect(links).toHaveLength(1);
+    expect(links[0]?.href).toBe('/after-script.svg');
     expect(tracked.wasCancelled()).toBe(true);
     expect(tracked.getChunksProduced()).toBeLessThanOrEqual(2);
   });
@@ -244,10 +262,10 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
       }
     );
 
-    const favicons = await extractLinkTagsFromResponse(tracked.response, 'https://example.com');
+    const links = await extractIconLinksFromResponse(tracked.response);
 
-    expect(favicons).toHaveLength(1);
-    expect(favicons[0]?.url).toBe('https://example.com/small-head.png');
+    expect(links).toHaveLength(1);
+    expect(links[0]?.href).toBe('/small-head.png');
     expect(tracked.wasCancelled()).toBe(true);
     expect(tracked.getBytesProduced()).toBeLessThan(128 * 1024);
   });
@@ -264,12 +282,12 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
       return '<link rel="icon" href="/way-too-late.png">';
     });
 
-    const favicons = await extractLinkTagsFromResponse(tracked.response, 'https://example.com', {
+    const links = await extractIconLinksFromResponse(tracked.response, {
       maxBytes: 64 * 1024,
     });
 
-    expect(favicons).toHaveLength(1);
-    expect(favicons[0]?.url).toBe('https://example.com/top-icon.png');
+    expect(links).toHaveLength(1);
+    expect(links[0]?.href).toBe('/top-icon.png');
     expect(tracked.wasCancelled()).toBe(true);
     // Should not read anywhere near the 200 * 16 KB = 3.2 MB payload
     expect(tracked.getBytesProduced()).toBeLessThanOrEqual(80 * 1024);
@@ -289,14 +307,29 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
       return null;
     });
 
-    const favicons = await extractLinkTagsFromResponse(tracked.response, 'https://example.com');
+    const links = await extractIconLinksFromResponse(tracked.response);
 
-    expect(favicons).toHaveLength(1);
-    expect(favicons[0]?.url).toBe('https://example.com/early.svg');
+    expect(links).toHaveLength(1);
+    expect(links[0]?.href).toBe('/early.svg');
     expect(tracked.wasCancelled()).toBe(true);
     expect(tracked.getBytesProduced()).toBeLessThanOrEqual(MAX_HTML_HEAD_SIZE + 128 * 1024);
   });
 
+  test('decodes named, decimal, and hex HTML entities safely', () => {
+    expect(decodeHtmlEntities('/icon.png?a=1&amp;b=2')).toBe('/icon.png?a=1&b=2');
+    expect(decodeHtmlEntities('&lt;svg id=&quot;a&quot; class=&#39;b&#x27;&gt;')).toBe(
+      `<svg id="a" class='b'>`
+    );
+    expect(decodeHtmlEntities('&#999999999;&unknown;')).toBe('&#999999999;&unknown;');
+  });
+
+  test('handles empty responses and responses with null body', async () => {
+    const empty = await extractIconLinksFromResponse(new Response(null));
+    expect(empty).toEqual([]);
+  });
+});
+
+describe('findFavicons with streaming HTMLRewriter extraction', () => {
   test('matches rel attributes case-insensitively and preserves scoring', async () => {
     const html = `
       <!doctype html>
@@ -315,26 +348,16 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
       </html>
     `;
 
-    const favicons = await extractLinkTagsFromResponse(
+    stubSinglePageFetch(
+      'https://example.com',
       new Response(html, { headers: { 'Content-Type': 'text/html' } }),
-      'https://example.com'
+      'https://example.com/'
     );
 
-    expect(favicons).toEqual([
-      {
-        url: 'https://example.com/upper-icon.png',
-        size: 32,
-        format: 'png',
-        source: 'link-tag',
-        score: 110, // 50 + 40 (32px) + 20 (png)
-      },
-      {
-        url: 'https://cdn.example.com/shortcut.ico',
-        size: undefined,
-        format: 'ico',
-        source: 'link-tag',
-        score: 55, // 50 + 5 (ico)
-      },
+    const { favicons } = await findFavicons('https://example.com', createTestConfig());
+    const linkTagFavicons = favicons.filter((f) => f.source === 'link-tag');
+
+    expect(linkTagFavicons).toEqual([
       {
         url: 'https://example.com/apple.png',
         size: 180,
@@ -348,6 +371,20 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
         format: 'image/svg+xml',
         source: 'link-tag',
         score: 140, // 50 + 100 (svg) - 10 (mask-icon)
+      },
+      {
+        url: 'https://example.com/upper-icon.png',
+        size: 32,
+        format: 'png',
+        source: 'link-tag',
+        score: 110, // 50 + 40 (32px) + 20 (png)
+      },
+      {
+        url: 'https://cdn.example.com/shortcut.ico',
+        size: undefined,
+        format: 'ico',
+        source: 'link-tag',
+        score: 55, // 50 + 5 (ico)
       },
     ]);
   });
@@ -367,40 +404,39 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
       </head></html>
     `;
 
-    const favicons = await extractLinkTagsFromResponse(
+    stubSinglePageFetch(
+      'https://example.com',
       new Response(html, { headers: { 'Content-Type': 'text/html' } }),
-      'https://example.com'
+      'https://example.com/'
     );
 
-    expect(favicons).toHaveLength(4);
-    expect(favicons[0]).toMatchObject({
+    const { favicons } = await findFavicons('https://example.com', createTestConfig());
+    const linkTagFavicons = favicons.filter((f) => f.source === 'link-tag');
+
+    expect(linkTagFavicons).toHaveLength(4);
+    expect(linkTagFavicons[0]).toMatchObject({
       url: urlEncodedSvg,
       format: 'image/svg+xml',
       score: 150,
     });
-    expect(favicons[1]).toMatchObject({
+    expect(linkTagFavicons[1]).toMatchObject({
       url: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"></svg>',
       format: 'image/svg+xml',
       score: 150,
     });
-    expect(favicons[2]).toMatchObject({
+    expect(linkTagFavicons[2]).toMatchObject({
       url: base64Png,
       size: 64,
       format: 'image/png',
       score: 120, // 50 + 50 (64px) + 20 (png)
     });
-    expect(favicons[3]).toMatchObject({
+    expect(linkTagFavicons[3]).toMatchObject({
       url: 'https://example.com/favicon.png?v=1&size=32&theme=dark',
       source: 'link-tag',
     });
   });
 
-  test('handles empty responses and responses with null body', async () => {
-    const empty = await extractLinkTagsFromResponse(new Response(null), 'https://example.com');
-    expect(empty).toEqual([]);
-  });
-
-  test('findFavicons resolves streamed link tags against finalUrl and preserves htmlTimedOut', async () => {
+  test('resolves streamed link tags against finalUrl and preserves htmlTimedOut', async () => {
     const config = createTestConfig({ REQUEST_TIMEOUT: 500 });
 
     // Case 1: Redirected streaming HTML with hanging body after </head> succeeds without timeout
@@ -410,15 +446,7 @@ describe('Streaming HTML head extraction (HTMLRewriter)', () => {
       }
       return 'hang';
     });
-    Object.defineProperty(trackedOk.response, 'url', { value: 'https://www.example.com/home' });
-
-    globalThis.fetch = ((input: RequestInfo | URL) => {
-      const requested = input instanceof Request ? input.url : input.toString();
-      if (requested === 'https://example.com') {
-        return Promise.resolve(trackedOk.response);
-      }
-      return Promise.resolve(new Response('not found', { status: 404 }));
-    }) as typeof fetch;
+    stubSinglePageFetch('https://example.com', trackedOk.response, 'https://www.example.com/home');
 
     const okResult = await findFavicons('https://example.com', config);
     expect(okResult.htmlTimedOut).toBe(false);

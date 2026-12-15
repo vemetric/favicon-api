@@ -9,12 +9,8 @@ import { parseDataUrl, validateImage } from './image-processor';
 import { isDataUrl } from './validators';
 import { withTimeout } from './abort-signal';
 import { safeFetch, readResponseBufferWithLimit } from './ssrf';
+import { extractIconLinksFromResponse, type HtmlIconLink } from './html-head-parser';
 
-/**
- * Maximum HTML bytes read when looking for favicon `<link>` tags before
- * cancelling the remaining response stream (e.g., if `</head>` / `<body>` are omitted).
- */
-export const MAX_HTML_HEAD_SIZE = 512 * 1024; // 512 KB
 const MAX_MANIFEST_SIZE = 1 * 1024 * 1024; // 1 MB
 
 /**
@@ -254,7 +250,8 @@ async function requestHtml(
   // Resolve link tags against the final URL after redirects
   const finalParsedUrl = new URL(finalUrl);
   const finalBaseUrl = `${finalParsedUrl.protocol}//${finalParsedUrl.host}`;
-  const favicons = await extractLinkTagsFromResponse(response, finalBaseUrl, { signal });
+  const links = await extractIconLinksFromResponse(response, { signal });
+  const favicons = links.map((link) => mapLinkToFavicon(link, finalBaseUrl));
 
   return {
     favicons,
@@ -263,272 +260,33 @@ async function requestHtml(
   };
 }
 
-const NAMED_HTML_ENTITIES: Record<string, string> = {
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-};
-
-function isValidCodePoint(codePoint: number): boolean {
-  return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff;
-}
-
 /**
- * Decode common HTML entities in attribute values (HTMLRewriter preserves raw
- * entity encoding inside `element.getAttribute()`).
+ * Convert a parsed HTML `<link>` icon descriptor into a scored FaviconSource
  */
-function decodeHtmlEntities(value: string): string {
-  if (!value.includes('&')) {
-    return value;
-  }
-
-  return value.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (match, entity: string) => {
-    if (entity.startsWith('#x') || entity.startsWith('#X')) {
-      const codePoint = Number.parseInt(entity.slice(2), 16);
-      return isValidCodePoint(codePoint) ? String.fromCodePoint(codePoint) : match;
-    }
-    if (entity.startsWith('#')) {
-      const codePoint = Number.parseInt(entity.slice(1), 10);
-      return isValidCodePoint(codePoint) ? String.fromCodePoint(codePoint) : match;
-    }
-    return NAMED_HTML_ENTITIES[entity.toLowerCase()] ?? match;
-  });
-}
-
-function buildFaviconFromLinkElement(
-  element: HTMLRewriterTypes.Element,
-  baseUrl: string
-): FaviconSource | null {
-  const rawHref = element.getAttribute('href');
-  if (!rawHref) return null;
-
-  const href = decodeHtmlEntities(rawHref);
-  if (!href) return null;
-
-  const sizes = element.getAttribute('sizes') ?? undefined;
-  let type = element.getAttribute('type') || '';
-  const rel = element.getAttribute('rel') || '';
+function mapLinkToFavicon(link: HtmlIconLink, baseUrl: string): FaviconSource {
+  let type = link.type;
 
   if (!type) {
-    if (isDataUrl(href)) {
-      const mimeMatch = href.match(/^data:([^;,]+)/i);
+    if (isDataUrl(link.href)) {
+      const mimeMatch = link.href.match(/^data:([^;,]+)/i);
       if (mimeMatch && mimeMatch[1]) {
         type = mimeMatch[1];
       }
     } else {
-      type = href.split('.').pop() || '';
+      type = link.href.split('.').pop() || '';
     }
   }
 
-  const size = parseSizes(sizes);
-  const score = calculateScore(size, type, rel);
+  const size = parseSizes(link.sizes);
+  const score = calculateScore(size, type, link.rel);
 
   return {
-    url: resolveUrl(href, baseUrl),
+    url: resolveUrl(link.href, baseUrl),
     size,
     format: type,
     source: 'link-tag',
     score,
   };
-}
-
-/**
- * Stream an HTML response through Bun's HTMLRewriter (lol-html) to extract
- * favicon `<link>` tags without buffering the full page or building a DOM tree.
- * Stops and cancels the remaining response stream as soon as `</head>` or
- * `<body>` is encountered, or once `maxBytes` have been read.
- */
-export async function extractLinkTagsFromResponse(
-  response: Response,
-  baseUrl: string,
-  options: { maxBytes?: number; signal?: AbortSignal } = {}
-): Promise<FaviconSource[]> {
-  const maxBytes = options.maxBytes ?? MAX_HTML_HEAD_SIZE;
-  const signal = options.signal;
-  const favicons: FaviconSource[] = [];
-  let headEnded = false;
-
-  const rewriter = new HTMLRewriter()
-    .on('link[rel*="icon" i]', {
-      element(element) {
-        if (headEnded) return;
-        const favicon = buildFaviconFromLinkElement(element, baseUrl);
-        if (favicon) {
-          favicons.push(favicon);
-        }
-      },
-    })
-    .on('head', {
-      element(element) {
-        element.onEndTag(() => {
-          headEnded = true;
-        });
-      },
-    })
-    .on('body', {
-      element() {
-        headEnded = true;
-      },
-    });
-
-  if (!response.body) {
-    if (signal?.aborted) {
-      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
-    }
-    const arrayBuffer = await response.arrayBuffer();
-    if (arrayBuffer.byteLength === 0) {
-      return favicons;
-    }
-    const bytes =
-      arrayBuffer.byteLength > maxBytes
-        ? new Uint8Array(arrayBuffer, 0, maxBytes)
-        : new Uint8Array(arrayBuffer);
-    rewriter.transform(bytes);
-    return favicons;
-  }
-
-  const upstream = response.body.getReader();
-  let totalBytes = 0;
-  let upstreamClosed = false;
-  let streamClosed = false;
-
-  const cancelUpstream = async (reason?: unknown): Promise<void> => {
-    if (upstreamClosed) return;
-    upstreamClosed = true;
-    await upstream.cancel(reason).catch(() => {});
-  };
-
-  const onAbort = (): void => {
-    void cancelUpstream(signal?.reason);
-  };
-
-  if (signal) {
-    if (signal.aborted) {
-      await cancelUpstream(signal.reason);
-      upstream.releaseLock();
-      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-  }
-
-  const boundedStream = new ReadableStream<Uint8Array>(
-    {
-      async pull(controller) {
-        try {
-          while (true) {
-            if (streamClosed) {
-              return;
-            }
-
-            if (signal?.aborted) {
-              await cancelUpstream(signal.reason);
-              if (!streamClosed) {
-                streamClosed = true;
-                controller.error(
-                  signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
-                );
-              }
-              return;
-            }
-
-            if (headEnded || totalBytes >= maxBytes) {
-              await cancelUpstream();
-              if (!streamClosed) {
-                streamClosed = true;
-                controller.close();
-              }
-              return;
-            }
-
-            const { done, value } = await upstream.read();
-
-            if (streamClosed) {
-              return;
-            }
-
-            if (signal?.aborted) {
-              await cancelUpstream(signal.reason);
-              if (!streamClosed) {
-                streamClosed = true;
-                controller.error(
-                  signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
-                );
-              }
-              return;
-            }
-
-            if (done) {
-              upstreamClosed = true;
-              streamClosed = true;
-              controller.close();
-              return;
-            }
-
-            if (!value || value.byteLength === 0) {
-              continue;
-            }
-
-            const remaining = maxBytes - totalBytes;
-            if (value.byteLength >= remaining) {
-              totalBytes += remaining;
-              controller.enqueue(value.subarray(0, remaining));
-              await cancelUpstream();
-              if (!streamClosed) {
-                streamClosed = true;
-                controller.close();
-              }
-              return;
-            }
-
-            totalBytes += value.byteLength;
-            controller.enqueue(value);
-            return;
-          }
-        } catch (error) {
-          await cancelUpstream(error);
-          if (!streamClosed) {
-            streamClosed = true;
-            controller.error(error);
-          }
-        }
-      },
-      async cancel(reason) {
-        streamClosed = true;
-        await cancelUpstream(reason);
-      },
-    },
-    { highWaterMark: 0 }
-  );
-
-  const transformed = rewriter.transform(new Response(boundedStream));
-  const outReader = transformed.body?.getReader();
-
-  try {
-    if (outReader) {
-      while (true) {
-        const { done } = await outReader.read();
-        if (done || headEnded) {
-          if (!done) {
-            await outReader.cancel().catch(() => {});
-          }
-          break;
-        }
-      }
-    }
-  } finally {
-    signal?.removeEventListener('abort', onAbort);
-    outReader?.releaseLock();
-    await cancelUpstream();
-    upstream.releaseLock();
-  }
-
-  if (signal?.aborted) {
-    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
-  }
-
-  return favicons;
 }
 
 /**
