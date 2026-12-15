@@ -7,9 +7,10 @@ import type { Context } from 'hono';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { AppConfig } from './lib/config';
-import type { FaviconResult, OutputFormat } from './types';
+import type { FaviconResult, OutputFormat, ProcessedImage } from './types';
 import { findFavicons, fetchBestFavicon } from './lib/favicon-finder';
 import { processImage } from './lib/image-processor';
+import { Singleflight, buildFaviconLookupKey, buildImageProcessKey } from './lib/singleflight';
 import { queryParamsSchema } from './lib/validators';
 import {
   generateSuccessHeaders,
@@ -27,8 +28,23 @@ import {
 import { resolveDomainMapping } from './lib/domain-mappings';
 import { SsrfError } from './lib/ssrf';
 
+interface FetchedFavicon {
+  data: Buffer;
+  format: string;
+  source: string;
+  url: string;
+}
+
+interface FaviconLookupResult {
+  favicon: FetchedFavicon | null;
+  htmlTimedOut: boolean;
+  timedOut: boolean;
+}
+
 export function createApp(config: AppConfig) {
   const app = new Hono();
+  const inFlightLookups = new Singleflight<FaviconLookupResult>();
+  const inFlightProcessing = new Singleflight<ProcessedImage>();
 
   // CORS middleware
   app.use(
@@ -136,30 +152,75 @@ export function createApp(config: AppConfig) {
 
       const { url, response, size, format, default: defaultImage } = parseResult.data;
 
-      // Find favicons with a request-scoped abort signal so timed-out work
-      // cannot continue in the background after fallback is returned.
+      // Deduplicate concurrent lookups for the same normalized target URL (+ effective
+      // fallback size when Google's fallback API is enabled) while keeping per-request
+      // abort/timeout handling isolated so one caller leaving cannot abort shared work.
       const faviconStart = Date.now();
-      const faviconAbortController = new AbortController();
-      const faviconTimeoutId = setTimeout(
-        () => faviconAbortController.abort(),
+      const requestSignal = c.req.raw.signal;
+      const requestTimeoutController = new AbortController();
+      const requestTimeoutId = setTimeout(
+        () =>
+          requestTimeoutController.abort(
+            new DOMException('Favicon lookup timed out', 'TimeoutError')
+          ),
         config.REQUEST_TIMEOUT
       );
+      const callerSignal = requestSignal
+        ? AbortSignal.any([requestSignal, requestTimeoutController.signal])
+        : requestTimeoutController.signal;
 
-      let favicon: { data: Buffer; format: string; source: string; url: string } | null = null;
-      let htmlTimedOut = false;
+      const lookupKey = buildFaviconLookupKey(url, config.USE_FALLBACK_API, size);
+      let lookupResult: FaviconLookupResult;
       try {
-        const found = await findFavicons(url, config, size, faviconAbortController.signal);
-        const favicons = found.favicons;
-        htmlTimedOut = found.htmlTimedOut;
-        if (favicons.length > 0) {
-          favicon = await fetchBestFavicon(favicons, config, faviconAbortController.signal);
+        lookupResult = await inFlightLookups.do(
+          lookupKey,
+          async (sharedSignal) => {
+            const found = await findFavicons(url, config, size, sharedSignal);
+            let fetched: FetchedFavicon | null = null;
+            if (found.favicons.length > 0) {
+              fetched = await fetchBestFavicon(found.favicons, config, sharedSignal);
+            }
+            // Also counts the HTML page not arriving in time: icons declared only in its
+            // link tags were never seen, so a later retry may still find one
+            return {
+              favicon: fetched,
+              htmlTimedOut: found.htmlTimedOut,
+              timedOut: sharedSignal.aborted || found.htmlTimedOut,
+            };
+          },
+          {
+            signal: callerSignal,
+            timeoutMs: config.REQUEST_TIMEOUT,
+          }
+        );
+      } catch (error) {
+        if (requestSignal?.aborted) {
+          logFaviconFetch({
+            url,
+            response,
+            format,
+            size,
+            success: false,
+            duration: Date.now() - faviconStart,
+            error: 'Request aborted',
+            headers: requestHeaders,
+          });
+          return new Response(null, { status: 499 });
+        }
+        if (requestTimeoutController.signal.aborted) {
+          lookupResult = {
+            favicon: null,
+            htmlTimedOut: false,
+            timedOut: true,
+          };
+        } else {
+          throw error;
         }
       } finally {
-        clearTimeout(faviconTimeoutId);
+        clearTimeout(requestTimeoutId);
       }
-      // Also counts the HTML page not arriving in time: icons declared only in its
-      // link tags were never seen, so a later retry may still find one
-      const timedOut = faviconAbortController.signal.aborted || htmlTimedOut;
+
+      const { favicon, timedOut } = lookupResult;
 
       if (!favicon || !favicon.data) {
         logFaviconFetch({
@@ -190,11 +251,17 @@ export function createApp(config: AppConfig) {
         headers: requestHeaders,
       });
 
-      // Process image if needed
-      const processed = await processImage(favicon.data, {
-        size,
-        format,
-      });
+      // Process image if needed (deduplicated across concurrent callers with identical output params)
+      const processKey = buildImageProcessKey(lookupKey, favicon.data, size, format);
+      const processed = await inFlightProcessing.do(
+        processKey,
+        () =>
+          processImage(favicon.data, {
+            size,
+            format,
+          }),
+        { signal: requestSignal }
+      );
 
       // Return response based on response type
       if (response === 'json') {
@@ -233,6 +300,9 @@ export function createApp(config: AppConfig) {
         'Content-Type': contentType,
       });
     } catch (error) {
+      if (c.req.raw.signal?.aborted) {
+        return new Response(null, { status: 499 });
+      }
       logger.error({ err: error }, 'Error processing request');
       const headers = generateErrorHeaders(config);
       return c.json({ error: 'Internal server error' }, 500, headers);
