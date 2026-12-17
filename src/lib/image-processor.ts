@@ -3,13 +3,20 @@
  * Handles resizing, format conversion, and optimization
  */
 
-import type { Sharp } from 'sharp';
 import sharp from 'sharp';
-import { sharpsFromIco } from 'sharp-ico';
+import { decode as decodeIco } from 'sharp-ico';
 import type { ImageProcessOptions, ProcessedImage } from '../types';
 import { detectFormatFromBuffer, isIco, isSvg, isGif } from './format-detector';
 
-sharp.cache({ files: 0, items: 20, memory: 20 });
+// Stateless CDN-backed service mostly sees unique domains: disable libvips op cache
+// and keep per-image libvips processing single-threaded to avoid native allocator bloat.
+sharp.cache(false);
+sharp.concurrency(1);
+
+// Cap decoded pixel count (~64 MB RGBA max) to prevent huge decompression-bomb RSS spikes.
+const SHARP_OPTIONS: sharp.SharpOptions = {
+  limitInputPixels: 4096 * 4096,
+};
 
 export interface ImageMetadata {
   format?: string;
@@ -58,33 +65,32 @@ export async function processImage(
     // Handle ICO files specially since Sharp doesn't support them natively
     if (isIco(imageData)) {
       try {
-        // Convert ICO to Sharp instance(s), get the largest one
-        const sharpInstances = await sharpsFromIco(imageData);
-        if (sharpInstances.length > 0) {
-          // Find the largest icon by examining metadata of all instances once
-          let largestSharp: Sharp | null = null;
-          let largestMetadata: sharp.Metadata | null = null;
-          let largestSize = 0;
+        // Decode ICO entries in JS and pick the largest frame before constructing
+        // a single Sharp pipeline (avoids allocating throwaway Sharp instances).
+        const icons = decodeIco(imageData);
+        let largestIcon: (typeof icons)[number] | null = null;
+        let largestSize = 0;
 
-          for (const sharpInstance of sharpInstances) {
-            if (!('metadata' in sharpInstance)) {
-              continue;
-            }
-
-            const metadata = await sharpInstance.metadata();
-            const size = (metadata.width || 0) * (metadata.height || 0);
-            if (size > largestSize) {
-              largestSize = size;
-              largestSharp = sharpInstance;
-              largestMetadata = metadata;
-            }
+        for (const icon of icons) {
+          const size = (icon.width || 0) * (icon.height || 0);
+          if (size > largestSize && icon.data.byteLength > 0) {
+            largestSize = size;
+            largestIcon = icon;
           }
+        }
 
-          if (!largestSharp || !largestMetadata) {
-            throw new Error('No valid Sharp instance found in ICO');
-          }
-
-          let pipeline = largestSharp;
+        if (largestIcon) {
+          let pipeline =
+            largestIcon.type === 'png'
+              ? sharp(largestIcon.data, SHARP_OPTIONS)
+              : sharp(largestIcon.data, {
+                  ...SHARP_OPTIONS,
+                  raw: {
+                    width: largestIcon.width,
+                    height: largestIcon.height,
+                    channels: 4,
+                  },
+                });
 
           if (options.size) {
             pipeline = pipeline.resize(options.size, options.size, {
@@ -96,7 +102,7 @@ export async function processImage(
           if (options.format) {
             pipeline = applyFormat(pipeline, options.format, options.quality);
           } else {
-            // Raw RGBA icons from sharpsFromIco need an explicit encoded output format
+            // Raw RGBA icons from decodeIco need an explicit encoded output format
             pipeline = pipeline.png();
           }
 
@@ -107,8 +113,8 @@ export async function processImage(
           return {
             data: outputBuffer,
             format: info.format || options.format || 'png',
-            width: info.width || largestMetadata.width || 0,
-            height: info.height || largestMetadata.height || 0,
+            width: info.width || largestIcon.width || 0,
+            height: info.height || largestIcon.height || 0,
             bytes: outputBuffer.length,
           };
         }
@@ -139,7 +145,7 @@ export async function processImage(
       }
 
       try {
-        const originalMetadata = await sharp(imageData).metadata();
+        const originalMetadata = await sharp(imageData, SHARP_OPTIONS).metadata();
         return {
           data: imageData,
           format: originalMetadata.format || detectFormatFromBuffer(imageData),
@@ -159,7 +165,7 @@ export async function processImage(
       }
     }
 
-    let pipeline = sharp(imageData);
+    let pipeline = sharp(imageData, SHARP_OPTIONS);
 
     // Resize if size is specified
     if (options.size) {
@@ -246,7 +252,7 @@ export async function validateImageWithMetadata(buffer: Buffer): Promise<ImageVa
       return { valid: true };
     }
 
-    const metadata = await sharp(buffer).metadata();
+    const metadata = await sharp(buffer, SHARP_OPTIONS).metadata();
     return { valid: true, metadata };
   } catch {
     return { valid: false };

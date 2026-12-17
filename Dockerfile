@@ -15,11 +15,15 @@ RUN bun install --frozen-lockfile --production
 FROM oven/bun:1.4.5-slim AS production
 WORKDIR /app
 
-# Install only runtime dependencies for Sharp (not dev packages)
+# Install runtime dependencies for Sharp and jemalloc (avoids glibc arena fragmentation with libvips)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libvips42 \
+    libjemalloc2 \
     wget \
     ca-certificates \
+    && JEMALLOC_PATH="$(find /usr/lib -name 'libjemalloc.so.2' -print -quit)" \
+    && test -n "$JEMALLOC_PATH" \
+    && ln -s "$JEMALLOC_PATH" /usr/local/lib/libjemalloc.so.2 \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
 
@@ -40,7 +44,12 @@ USER bunuser
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
   CMD wget --no-verbose --tries=1 --spider http://localhost:3000/health || exit 1
 
-ENV NODE_ENV production
+ENV NODE_ENV=production
+# Preload jemalloc with a 5s decay window so native allocations (Sharp/libvips)
+# are returned to the OS instead of accumulating in glibc malloc arenas.
+ENV LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
+ENV MALLOC_CONF="dirty_decay_ms:5000,muzzy_decay_ms:5000"
+ENV VIPS_CONCURRENCY=1
 
 EXPOSE 3000
 
