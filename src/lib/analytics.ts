@@ -12,14 +12,17 @@ let vemetricClient: Vemetric | null = null;
  * Initialize Vemetric client if token is configured
  */
 export function initVemetric(token?: string, host?: string): void {
-  if (token) {
-    vemetricClient = new Vemetric({
-      token,
-      ...(host && { host }),
-    });
-    // eslint-disable-next-line no-console
-    console.info(`✓ Vemetric analytics initialized${host ? ` (host: ${host})` : ''}`);
+  if (!token) {
+    vemetricClient = null;
+    return;
   }
+
+  vemetricClient = new Vemetric({
+    token,
+    ...(host && { host }),
+  });
+  // eslint-disable-next-line no-console
+  console.info(`✓ Vemetric analytics initialized${host ? ` (host: ${host})` : ''}`);
 }
 
 /**

@@ -2,8 +2,12 @@
  * Unit tests for analytics utility functions
  */
 
-import { describe, test, expect } from 'bun:test';
-import { extractUserIdentifier } from '../../src/lib/analytics';
+import { describe, test, expect, afterEach } from 'bun:test';
+import {
+  extractUserIdentifier,
+  initVemetric,
+  trackFaviconFetch,
+} from '../../src/lib/analytics';
 
 describe('Analytics Utilities', () => {
   describe('extractUserIdentifier', () => {
@@ -272,6 +276,128 @@ describe('Analytics Utilities', () => {
         expect(result.identifier).toBe('oldsite.com');
         expect(result.source).toBe('referer');
       });
+    });
+  });
+
+  describe('trackFaviconFetch', () => {
+    const originalFetch = globalThis.fetch;
+
+    afterEach(() => {
+      globalThis.fetch = originalFetch;
+      initVemetric(undefined);
+    });
+
+    test('should be a no-op when not initialized', async () => {
+      let called = false;
+      globalThis.fetch = (async () => {
+        called = true;
+        return new Response('ok');
+      }) as unknown as typeof fetch;
+
+      await trackFaviconFetch({
+        url: 'https://example.com',
+        success: true,
+        duration: 42,
+      });
+
+      expect(called).toBe(false);
+    });
+
+    test('should POST event with timeout signal and drain response body', async () => {
+      let capturedUrl = '';
+      let capturedInit: RequestInit | undefined;
+      let bodyRead = false;
+
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        capturedUrl = typeof input === 'string' ? input : input.toString();
+        capturedInit = init;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            bodyRead = true;
+            controller.enqueue(new TextEncoder().encode('{"ok":true}'));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-length': '11' },
+        });
+      }) as unknown as typeof fetch;
+
+      initVemetric('test-token-123', 'https://hub.example.test');
+
+      await trackFaviconFetch({
+        url: 'https://github.com',
+        faviconUrl: 'https://github.com/favicon.ico',
+        source: 'link-tag',
+        format: 'ico',
+        size: 64,
+        response: 'image',
+        success: true,
+        duration: 120,
+        headers: { origin: 'https://app.example.com' },
+      });
+
+      expect(capturedUrl).toBe('https://hub.example.test/e');
+      expect(capturedInit?.method).toBe('POST');
+      expect(capturedInit?.signal).toBeInstanceOf(AbortSignal);
+      expect(capturedInit?.headers).toEqual({
+        'Content-Type': 'application/json',
+        Token: 'test-token-123',
+        'V-SDK': 'node',
+        'V-SDK-Version': '0.3.1',
+      });
+      expect(JSON.parse(capturedInit?.body as string)).toEqual({
+        name: 'FaviconFetchSuccess',
+        userIdentifier: 'app.example.com',
+        displayName: 'app.example.com',
+        customData: {
+          targetUrl: 'https://github.com',
+          faviconUrl: 'https://github.com/favicon.ico',
+          source: 'link-tag',
+          format: 'ico',
+          size: 64,
+          response: 'image',
+          duration: 120,
+          identifierSource: 'origin',
+        },
+      });
+      expect(bodyRead).toBe(true);
+    });
+
+    test('should cancel oversized responses without leaking', async () => {
+      let cancelled = false;
+      const originalConsoleError = console.error;
+      console.error = () => {};
+
+      try {
+        globalThis.fetch = (async () => {
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              controller.enqueue(new Uint8Array(70_000));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 503,
+          });
+        }) as unknown as typeof fetch;
+
+        initVemetric('test-token-123', 'https://hub.example.test');
+
+        await trackFaviconFetch({
+          url: 'https://example.com',
+          success: false,
+          duration: 500,
+          error: 'Failed to fetch favicon',
+        });
+
+        expect(cancelled).toBe(true);
+      } finally {
+        console.error = originalConsoleError;
+      }
     });
   });
 });

@@ -444,5 +444,13 @@ describe('Image Processor', () => {
       expect(result.metadata).toBeUndefined();
       expect(await validateImage(invalid)).toBe(false);
     });
+
+    test('should configure Sharp with cache disabled and concurrency capped at 1', () => {
+      const cache = sharp.cache();
+      expect(cache.memory.max).toBe(0);
+      expect(cache.files.max).toBe(0);
+      expect(cache.items.max).toBe(0);
+      expect(sharp.concurrency()).toBe(1);
+    });
   });
 });
