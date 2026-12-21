@@ -7,13 +7,6 @@ import { Vemetric } from '@vemetric/node';
 import { createHash } from 'crypto';
 
 let vemetricClient: Vemetric | null = null;
-let inflightTracking = 0;
-
-/**
- * Cap simultaneous fire-and-forget analytics POSTs so heavy request bursts
- * shed excess tracking rather than opening hundreds of sockets that time out.
- */
-export const MAX_INFLIGHT_ANALYTICS = 32;
 
 /**
  * Initialize Vemetric client if token is configured
@@ -120,30 +113,24 @@ export async function trackFaviconFetch(data: {
     ip?: string;
   };
 }): Promise<void> {
-  if (!vemetricClient || inflightTracking >= MAX_INFLIGHT_ANALYTICS) return;
+  if (!vemetricClient) return;
 
-  const client = vemetricClient;
   const eventName = data.success ? 'FaviconFetchSuccess' : 'FaviconFetchFailure';
   const identifierData = extractUserIdentifier(data.headers);
 
-  inflightTracking += 1;
-  try {
-    await client.trackEvent(eventName, {
-      userIdentifier: identifierData.identifier,
-      userDisplayName: identifierData.identifier,
-      eventData: {
-        targetUrl: data.url, // URL of the favicon being fetched
-        faviconUrl: data.faviconUrl, // Actual favicon URL used
-        source: data.source,
-        format: data.format,
-        size: data.size,
-        response: data.response,
-        duration: data.duration,
-        error: data.error,
-        identifierSource: identifierData.source, // Source of the user identifier
-      },
-    });
-  } finally {
-    inflightTracking = Math.max(0, inflightTracking - 1);
-  }
+  await vemetricClient.trackEvent(eventName, {
+    userIdentifier: identifierData.identifier,
+    userDisplayName: identifierData.identifier,
+    eventData: {
+      targetUrl: data.url, // URL of the favicon being fetched
+      faviconUrl: data.faviconUrl, // Actual favicon URL used
+      source: data.source,
+      format: data.format,
+      size: data.size,
+      response: data.response,
+      duration: data.duration,
+      error: data.error,
+      identifierSource: identifierData.source, // Source of the user identifier
+    },
+  });
 }
