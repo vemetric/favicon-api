@@ -6,6 +6,7 @@ import { describe, test, expect, afterEach } from 'bun:test';
 import {
   extractUserIdentifier,
   initVemetric,
+  MAX_INFLIGHT_ANALYTICS,
   trackFaviconFetch,
 } from '../../src/lib/analytics';
 
@@ -398,6 +399,51 @@ describe('Analytics Utilities', () => {
       } finally {
         console.error = originalConsoleError;
       }
+    });
+
+    test('should drop excess concurrent events above MAX_INFLIGHT_ANALYTICS and recover once settled', async () => {
+      let fetchCalls = 0;
+      const resolvers: Array<() => void> = [];
+
+      globalThis.fetch = (() => {
+        fetchCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolvers.push(() => resolve(new Response('{"ok":true}', { status: 200 })));
+        });
+      }) as unknown as typeof fetch;
+
+      initVemetric('test-token-123', 'https://hub.example.test');
+
+      const pending = Array.from({ length: MAX_INFLIGHT_ANALYTICS + 5 }, (_, i) =>
+        trackFaviconFetch({
+          url: `https://example-${i}.com`,
+          success: true,
+          duration: 10,
+        })
+      );
+
+      // Give microtasks a tick to start all accepted fetch calls
+      await Promise.resolve();
+      expect(fetchCalls).toBe(MAX_INFLIGHT_ANALYTICS);
+
+      for (const resolve of resolvers) {
+        resolve();
+      }
+      await Promise.all(pending);
+
+      // Once settled, subsequent events should be accepted again
+      globalThis.fetch = (async () => {
+        fetchCalls += 1;
+        return new Response('{"ok":true}', { status: 200 });
+      }) as unknown as typeof fetch;
+
+      await trackFaviconFetch({
+        url: 'https://after-burst.com',
+        success: true,
+        duration: 10,
+      });
+
+      expect(fetchCalls).toBe(MAX_INFLIGHT_ANALYTICS + 1);
     });
   });
 });
