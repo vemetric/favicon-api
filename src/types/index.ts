@@ -24,6 +24,7 @@ export interface ImageProcessOptions {
   size?: number;
   format?: 'png' | 'jpg' | 'jpeg' | 'ico' | 'webp' | 'svg';
   quality?: number;
+  metadataOnly?: boolean;
 }
 
 export interface ProcessedImage {

@@ -6,6 +6,7 @@ import { describe, test, expect } from 'bun:test';
 import sharp from 'sharp';
 import { encode as encodeIco } from 'sharp-ico';
 import {
+  parseRasterHeader,
   processImage,
   validateImage,
   validateImageWithMetadata,
@@ -412,6 +413,31 @@ describe('Image Processor', () => {
       expect(actual.height).toBe(32);
     });
 
+    test('should skip PNG encoding for BMP-based ICOs when metadataOnly is set', async () => {
+      const bmpIco = createBmpIco(16, 16);
+
+      const result = await processImage(bmpIco, { metadataOnly: true });
+
+      expect(result.data).toBe(bmpIco);
+      expect(result.format).toBe('ico');
+      expect(result.width).toBe(16);
+      expect(result.height).toBe(16);
+      expect(result.bytes).toBe(bmpIco.length);
+    });
+
+    test('should pass through PNG-embedded ICO frames without re-encoding', async () => {
+      const png16 = await createRasterImage(16, 16, 'png');
+      const png48 = await createRasterImage(48, 48, 'png');
+      const ico = encodeIco([png16, png48]);
+
+      const result = await processImage(ico, {});
+
+      expect(result.format).toBe('png');
+      expect(result.width).toBe(48);
+      expect(result.height).toBe(48);
+      expect(result.data.equals(png48)).toBe(true);
+    });
+
     test('should gracefully fall back to original buffer for corrupted ICO data', async () => {
       const corruptedIco = Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0xff]);
       const result = await processImage(corruptedIco, {});
@@ -443,6 +469,25 @@ describe('Image Processor', () => {
       expect(result.valid).toBe(false);
       expect(result.metadata).toBeUndefined();
       expect(await validateImage(invalid)).toBe(false);
+    });
+
+    test('should parse PNG, JPEG, WebP, and GIF headers in pure JS', async () => {
+      const png = await createRasterImage(48, 32, 'png');
+      const jpeg = await createRasterImage(64, 40, 'jpeg');
+      const webpLossy = await createRasterImage(36, 24, 'webp');
+      const webpLossless = await sharp({
+        create: { width: 28, height: 20, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } },
+      })
+        .webp({ lossless: true })
+        .toBuffer();
+      const gif = await createRasterImage(24, 18, 'gif');
+
+      expect(parseRasterHeader(png)).toEqual({ format: 'png', width: 48, height: 32 });
+      expect(parseRasterHeader(jpeg)).toEqual({ format: 'jpeg', width: 64, height: 40 });
+      expect(parseRasterHeader(webpLossy)).toEqual({ format: 'webp', width: 36, height: 24 });
+      expect(parseRasterHeader(webpLossless)).toEqual({ format: 'webp', width: 28, height: 20 });
+      expect(parseRasterHeader(gif)).toEqual({ format: 'gif', width: 24, height: 18 });
+      expect(parseRasterHeader(Buffer.from('<html><body>404</body></html>'))).toBeNull();
     });
 
     test('should configure Sharp with cache disabled and concurrency capped at 1', () => {

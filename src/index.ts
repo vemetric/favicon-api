@@ -205,6 +205,7 @@ export function createApp(config: AppConfig) {
         {
           size,
           format,
+          metadataOnly: response === 'json' && !size && !format,
         },
         favicon.metadata
       );
