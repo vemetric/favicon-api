@@ -2,7 +2,7 @@
 # Uses Bun runtime for fast TypeScript execution
 
 # Build stage
-FROM oven/bun:1.4.5-slim AS builder
+FROM oven/bun:1.5.0-slim AS builder
 WORKDIR /app
 
 # Copy package files
@@ -12,7 +12,7 @@ COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
 
 # Production stage
-FROM oven/bun:1.4.5-slim AS production
+FROM oven/bun:1.5.0-slim AS production
 WORKDIR /app
 
 # Install runtime dependencies for Sharp and jemalloc (avoids glibc arena fragmentation with libvips)
