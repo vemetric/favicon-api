@@ -22,22 +22,6 @@ const SHARP_OPTIONS: SharpOptions = {
 const VALID_PNG_BIT_DEPTHS = new Set([1, 2, 4, 8, 16]);
 const VALID_PNG_COLOR_TYPES = new Set([0, 2, 3, 4, 6]);
 
-let sharpQueue: Promise<unknown> = Promise.resolve();
-
-/**
- * Serialize all native Sharp/libvips calls so two N-API worker threads never
- * access libvips / GLib-GObject signal tables concurrently.
- */
-export function runWithSharpLock<T>(fn: () => Promise<T>): Promise<T> {
-  const result = sharpQueue.then(fn, fn);
-  // Keep the queue tail settled so a rejected job never blocks subsequent jobs
-  sharpQueue = result.then(
-    () => undefined,
-    () => undefined
-  );
-  return result;
-}
-
 function isValidDimensions(width: number, height: number): boolean {
   return width > 0 && height > 0 && width * height <= MAX_INPUT_PIXELS;
 }
@@ -338,36 +322,34 @@ export async function processImage(
             };
           }
 
-          const { data: outputBuffer, info } = await runWithSharpLock(async () => {
-            let pipeline =
-              largestIcon.type === 'png'
-                ? sharp(largestIcon.data, SHARP_OPTIONS)
-                : sharp(largestIcon.data, {
-                    ...SHARP_OPTIONS,
-                    raw: {
-                      width: largestIcon.width,
-                      height: largestIcon.height,
-                      channels: 4,
-                    },
-                  });
+          let pipeline =
+            largestIcon.type === 'png'
+              ? sharp(largestIcon.data, SHARP_OPTIONS)
+              : sharp(largestIcon.data, {
+                  ...SHARP_OPTIONS,
+                  raw: {
+                    width: largestIcon.width,
+                    height: largestIcon.height,
+                    channels: 4,
+                  },
+                });
 
-            if (options.size) {
-              pipeline = pipeline.resize(options.size, options.size, {
-                fit: 'contain',
-                background: { r: 0, g: 0, b: 0, alpha: 0 },
-              });
-            }
-
-            if (options.format) {
-              pipeline = applyFormat(pipeline, options.format, options.quality);
-            } else {
-              // Raw RGBA icons from decodeIco need an explicit encoded output format
-              pipeline = pipeline.png();
-            }
-
-            return pipeline.toBuffer({
-              resolveWithObject: true,
+          if (options.size) {
+            pipeline = pipeline.resize(options.size, options.size, {
+              fit: 'contain',
+              background: { r: 0, g: 0, b: 0, alpha: 0 },
             });
+          }
+
+          if (options.format) {
+            pipeline = applyFormat(pipeline, options.format, options.quality);
+          } else {
+            // Raw RGBA icons from decodeIco need an explicit encoded output format
+            pipeline = pipeline.png();
+          }
+
+          const { data: outputBuffer, info } = await pipeline.toBuffer({
+            resolveWithObject: true,
           });
 
           return {
@@ -406,9 +388,7 @@ export async function processImage(
       }
 
       try {
-        const originalMetadata = await runWithSharpLock(() =>
-          sharp(imageData, SHARP_OPTIONS).metadata()
-        );
+        const originalMetadata = await sharp(imageData, SHARP_OPTIONS).metadata();
         return {
           data: imageData,
           format: originalMetadata.format || detectFormatFromBuffer(imageData),
@@ -428,25 +408,23 @@ export async function processImage(
       }
     }
 
-    // Process the image and read output info in a single serialized Sharp pass
-    const { data: outputBuffer, info } = await runWithSharpLock(async () => {
-      let pipeline = sharp(imageData, SHARP_OPTIONS);
+    let pipeline = sharp(imageData, SHARP_OPTIONS);
 
-      // Resize if size is specified
-      if (options.size) {
-        pipeline = pipeline.resize(options.size, options.size, {
-          fit: 'contain',
-          background: { r: 0, g: 0, b: 0, alpha: 0 },
-        });
-      }
+    // Resize if size is specified
+    if (options.size) {
+      pipeline = pipeline.resize(options.size, options.size, {
+        fit: 'contain',
+        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      });
+    }
 
-      // Convert format if specified
-      if (options.format) {
-        pipeline = applyFormat(pipeline, options.format, options.quality);
-      }
+    // Convert format if specified
+    if (options.format) {
+      pipeline = applyFormat(pipeline, options.format, options.quality);
+    }
 
-      return pipeline.toBuffer({ resolveWithObject: true });
-    });
+    // Process the image and read output info in a single pass
+    const { data: outputBuffer, info } = await pipeline.toBuffer({ resolveWithObject: true });
 
     return {
       data: outputBuffer,
@@ -530,7 +508,7 @@ export async function validateImageWithMetadata(buffer: Buffer): Promise<ImageVa
       return { valid: false };
     }
 
-    const metadata = await runWithSharpLock(() => sharp(buffer, SHARP_OPTIONS).metadata());
+    const metadata = await sharp(buffer, SHARP_OPTIONS).metadata();
     return { valid: true, metadata };
   } catch {
     return { valid: false };

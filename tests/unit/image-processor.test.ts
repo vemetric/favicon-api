@@ -8,7 +8,6 @@ import { encode as encodeIco } from 'sharp-ico';
 import {
   parseRasterHeader,
   processImage,
-  runWithSharpLock,
   validateImage,
   validateImageWithMetadata,
 } from '../../src/lib/image-processor';
@@ -489,45 +488,6 @@ describe('Image Processor', () => {
       expect(parseRasterHeader(webpLossless)).toEqual({ format: 'webp', width: 28, height: 20 });
       expect(parseRasterHeader(gif)).toEqual({ format: 'gif', width: 24, height: 18 });
       expect(parseRasterHeader(Buffer.from('<html><body>404</body></html>'))).toBeNull();
-    });
-
-    test('should serialize concurrent Sharp operations via runWithSharpLock', async () => {
-      let active = 0;
-      let maxActive = 0;
-      const order: number[] = [];
-
-      const results = await Promise.allSettled([
-        runWithSharpLock(async () => {
-          active += 1;
-          maxActive = Math.max(maxActive, active);
-          await Bun.sleep(15);
-          order.push(1);
-          active -= 1;
-          return 'first';
-        }),
-        runWithSharpLock(async () => {
-          active += 1;
-          maxActive = Math.max(maxActive, active);
-          await Bun.sleep(10);
-          order.push(2);
-          active -= 1;
-          throw new Error('boom');
-        }),
-        runWithSharpLock(async () => {
-          active += 1;
-          maxActive = Math.max(maxActive, active);
-          await Bun.sleep(5);
-          order.push(3);
-          active -= 1;
-          return 'third';
-        }),
-      ]);
-
-      expect(maxActive).toBe(1);
-      expect(order).toEqual([1, 2, 3]);
-      expect(results[0]?.status).toBe('fulfilled');
-      expect(results[1]?.status).toBe('rejected');
-      expect(results[2]?.status).toBe('fulfilled');
     });
 
     test('should configure Sharp with cache disabled and concurrency capped at 1', () => {
