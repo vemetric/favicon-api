@@ -103,7 +103,7 @@ export async function initializeFallbackImage(config: AppConfig): Promise<void> 
     const format = isSvg(buffer) ? 'svg' : detectFormatFromBuffer(buffer);
 
     // Extract dimensions using processImage (reusing validation metadata when available)
-    const processed = await processImage(buffer, {}, validation.metadata);
+    const processed = await processImage(buffer, { metadataOnly: true }, validation.metadata);
 
     cachedFallback = {
       buffer,
@@ -185,7 +185,7 @@ export async function fetchCustomDefault(
   const format = isSvg(buffer) ? 'svg' : detectFormatFromBuffer(buffer);
 
   // Extract dimensions using processImage (reusing validation metadata when available)
-  const processed = await processImage(buffer, {}, validation.metadata);
+  const processed = await processImage(buffer, { metadataOnly: true }, validation.metadata);
 
   return {
     buffer,
